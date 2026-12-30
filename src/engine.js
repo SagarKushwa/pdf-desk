@@ -1137,9 +1137,13 @@ function eraseUnder(doc, index, it) {
     if (Math.min(c[0][0], c[1][0]) < x + w && Math.max(c[0][0], c[1][0]) > x && Math.min(c[0][1], c[1][1]) < y + h && Math.max(c[0][1], c[1][1]) > y) annots.delete(i);
   }
   page.destroy(); page = doc.loadPage(index);
-  const a = page.createAnnotation("Redact");
-  a.setQuadPoints([[x, y, x + w, y, x, y + h, x + w, y + h]]);
-  page.applyRedactions(false, 2, 1, 0);
+  // Letters go when their middle is inside the box, so a letter that only touches the edge stays, as it does on screen.
+  const dots = [];
+  page.toStructuredText("preserve-whitespace").walk({ onChar(_c, _o, _f, _s, q) { const mx = (q[0] + q[6]) / 2, my = (q[1] + q[7]) / 2, d = 0.05; if (mx > x && mx < x + w && my > y && my < y + h) dots.push([mx - d, my - d, mx + d, my - d, mx - d, my + d, mx + d, my + d]); } });
+  const ix = Math.min(3, w / 4), iy = Math.min(3, h / 4), quad = (x0, y0, x1, y1) => [x0, y0, x1, y0, x0, y1, x1, y1];
+  const wipe = (quads, ...how) => { const a = page.createAnnotation("Redact"); a.setQuadPoints(quads); page.applyRedactions(false, ...how); page.destroy(); page = doc.loadPage(index); };
+  wipe([...dots, quad(x + ix, y + iy, x + w - ix, y + h - iy)], 0, 0, 0); // words
+  wipe([quad(x, y, x + w, y + h)], 2, 1, 1); // pictures and drawings
   page.destroy();
   obj.delete("Thumb");
   page = doc.loadPage(index);

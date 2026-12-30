@@ -1,7 +1,7 @@
 import { zipSync } from "fflate";
 import { shapeOps, lengthText } from "./shapes.js";
 
-const VERSION = "1.5";
+const VERSION = "1.6";
 
 /* ================= engine link ================= */
 const $ = (s, r = document) => r.querySelector(s);
