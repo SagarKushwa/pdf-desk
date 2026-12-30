@@ -1,7 +1,7 @@
 import { zipSync } from "fflate";
 import { shapeOps, lengthText } from "./shapes.js";
 
-const VERSION = "1.3";
+const VERSION = "1.4";
 
 /* ================= engine link ================= */
 const $ = (s, r = document) => r.querySelector(s);
@@ -1320,6 +1320,15 @@ const SCALES = [
   ["Metric", [20, 25, 50, 75, 100, 200, 250, 500, 1000].map((n) => [`1:${n}`, (n * 0.0254) / 72]), "m"],
 ];
 const setScale = (ids, sc) => commit(state.pages.map((p) => (ids && !ids.includes(p.id) ? p : { ...p, scale: sc, items: p.items.map((i) => (i.per ? { ...i, per: sc.per, unit: sc.unit } : i)) })));
+// Paper sizes people know by name, in inches, short side first.
+const PAPERS = [["Letter", 8.5, 11], ["Legal", 8.5, 14], ["Tabloid", 11, 17], ["ANSI C", 17, 22], ["ANSI D", 22, 34], ["ANSI E", 34, 44], ["Arch A", 9, 12], ["Arch B", 12, 18], ["Arch C", 18, 24], ["Arch D", 24, 36], ["Arch E1", 30, 42], ["Arch E", 36, 48],
+  ...[["A5", 148, 210], ["A4", 210, 297], ["A3", 297, 420], ["A2", 420, 594], ["A1", 594, 841], ["A0", 841, 1189]].map(([n, a, b]) => [n, a / 25.4, b / 25.4])];
+function pageSize(p) {
+  const w = pw(p) / 72, h = ph(p) / 72, [a, b] = [Math.min(w, h), Math.max(w, h)], r = (v) => +v.toFixed(2);
+  const name = PAPERS.find(([, x, y]) => Math.abs(x - a) < 0.06 && Math.abs(y - b) < 0.06)?.[0];
+  return el("div", { class: "psize" }, el("b", {}, `${r(w)} × ${r(h)} in`), name ? el("span", {}, name) : "", el("small", {}, `${Math.round(w * 25.4)} × ${Math.round(h * 25.4)} mm, width × height`),
+    p.scale ? el("small", {}, `Real size: ${lengthText(pw(p) * p.scale.per, p.scale.unit)} × ${lengthText(ph(p) * p.scale.per, p.scale.unit)}`) : "");
+}
 function measureSide(s) {
   const p = state.pages[current]; if (!p) return;
   const now = p.scale, many = state.pages.length > 1;
@@ -1328,6 +1337,7 @@ function measureSide(s) {
   const sel = el("select", { "aria-label": "Scale", onchange: () => { const [g, i] = sel.value.split("|").map(Number); if (sel.value === "") return; const [label, per] = SCALES[g][1][i]; if (!tool2.measure || tool2.measure === "known") tool2.measure = "dist"; setScale([p.id], { label, per, unit: SCALES[g][2] }); pickTool(tool2.measure); } },
     el("option", { value: "" }, now ? now.label : "Choose the scale"), ...SCALES.map(([n, list], g) => el("optgroup", { label: n }, ...list.map(([l], i) => el("option", { value: g + "|" + i, selected: now?.label === l }, l)))));
   s.replaceChildren(el("h2", {}, "Measure"), el("p", {}, "The scale is usually printed in the title block. Check one known dimension first, because a plan printed at half size measures wrong."),
+    el("h3", {}, `Size of page ${current + 1}`), pageSize(p),
     el("h3", {}, `Scale of page ${current + 1}`), sel,
     btn("Set from a known length", () => pickTool("known"), tool2.measure === "known" ? "on" : ""),
     now && many ? btn("Use this scale on all pages", () => { setScale(null, now); side(); toast(`All pages now use ${now.label}.`); }) : "",
