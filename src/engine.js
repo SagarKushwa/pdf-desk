@@ -1,0 +1,1317 @@
+// PDF engine: everything that touches the PDF itself. Runs in a worker (or in node for tests).
+import * as mupdf from "mupdf";
+import { shapeOps } from "./shapes.js";
+const { Matrix, ColorSpace } = mupdf;
+
+const sources = new Map(); // id -> {id,name,bytes,password,doc,work,orig,lists}
+let nextId = 1;
+
+export class NeedPassword extends Error {}
+
+const cat = (a, b) => Matrix.concat(a, b);
+const pt = (m, x, y) => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+const num = (n) => (Math.abs(n) < 1e-6 ? "0" : String(+n.toFixed(5)));
+const cm = (m) => m.map(num).join(" ");
+const norm = (r) => (((r % 360) + 360) % 360);
+
+function openCopy(src) {
+  const doc = new mupdf.PDFDocument(src.bytes);
+  if (doc.needsPassword()) doc.authenticatePassword(src.password || "");
+  return doc;
+}
+
+/* ---------- opening ---------- */
+
+export function open({ name, bytes, password }) {
+  bytes = new Uint8Array(bytes);
+  if (/\.(png|jpe?g)$/i.test(name)) bytes = imageToPdf(bytes);
+  let doc;
+  try {
+    doc = new mupdf.PDFDocument(bytes);
+  } catch (e) {
+    throw new Error("This file could not be read as a PDF. It may be damaged.");
+  }
+  let locked = false;
+  if (doc.needsPassword()) {
+    locked = true;
+    if (!password || !doc.authenticatePassword(password)) throw new NeedPassword(password ? "wrong" : "needed");
+  }
+  const n = doc.countPages();
+  if (!n) throw new Error("This PDF has no pages.");
+  const pages = [];
+  for (let i = 0; i < n; i++) {
+    const p = doc.loadPage(i);
+    const b = p.getBounds();
+    pages.push({ w: b[2] - b[0], h: b[3] - b[1] });
+    p.destroy();
+  }
+  const form = doc.getTrailer().get("Root", "AcroForm");
+  let signed = false, fields = false;
+  if (form.isDictionary()) {
+    const f = form.get("SigFlags");
+    signed = f.isNumber() && (f.asNumber() & 1) === 1;
+    const list = form.get("Fields");
+    fields = list.isArray() && list.length > 0;
+  }
+  const id = nextId++;
+  sources.set(id, { id, name, bytes, password, doc, work: null, orig: new Map(), applied: new Map(), lists: new Map(), fields });
+  return { id, name, pages, signed, fields, locked, size: bytes.length };
+}
+
+export function close({ id }) { sources.delete(id); }
+
+function imageToPdf(bytes) {
+  const img = new mupdf.Image(bytes);
+  const doc = new mupdf.PDFDocument();
+  const w = img.getWidth(), h = img.getHeight();
+  const dpi = Math.max(img.getXResolution() || 96, Math.max(w, h) / 17);
+  const W = (w * 72) / dpi, H = (h * 72) / dpi;
+  const ref = doc.addImage(img);
+  const page = doc.addPage([0, 0, W, H], 0, { XObject: { Im0: ref } }, `q ${num(W)} 0 0 ${num(H)} 0 0 cm /Im0 Do Q`);
+  doc.insertPage(-1, page);
+  return doc.saveToBuffer("compress").asUint8Array().slice();
+}
+
+/* ---------- drawing pages ---------- */
+
+const hasEdits = (e) => e && Object.keys(e).length > 0;
+
+// The document to read a page from, with its current edits and filled-in fields.
+function currentDoc(src, index, edits, forms) {
+  const key = hasEdits(edits) ? JSON.stringify(edits) : "", filled = hasEdits(forms);
+  if (!key && !filled) return src.doc;
+  // Emptying a field again starts from a clean copy, so the page looks exactly like the original.
+  if (src.work && Object.keys(src.filled).some((n) => !(n in (forms || {})))) { src.work = null; src.applied.clear(); src.orig.clear(); }
+  if (!src.work) { src.work = openCopy(src); src.filled = {}; }
+  if (JSON.stringify(src.filled) !== JSON.stringify(forms || {})) { fillForm(src.work, src, forms || {}, src.filled); src.filled = { ...forms }; }
+  if ((src.applied.get(index) || "") !== key) {
+    const obj = src.work.findPage(index);
+    if (!src.orig.has(index)) src.orig.set(index, { c: obj.get("Contents"), r: obj.getInheritable("Resources") });
+    const o = src.orig.get(index);
+    src.applied.delete(index);
+    for (const [an, r] of o.moved || []) an.put("Rect", r);
+    o.moved = null;
+    obj.put("Contents", o.c);
+    obj.put("Resources", o.r);
+    if (key) { o.moved = applyEdits(src.work, index, edits, src); src.applied.set(index, key); }
+  }
+  return src.work;
+}
+
+/* ---------- form fields ---------- */
+
+const onState = (w) => { let v = "Yes"; const n = w.getObject().get("AP", "N"); if (n.isDictionary()) n.forEach((_x, k) => { if (k !== "Off") v = String(k); }); return v; };
+const chosen = (w) => { const v = w.getObject().get("AS"); return v.isName() ? v.asName() : "Off"; };
+function fieldsOf(src) {
+  if (src.fieldList) return src.fieldList;
+  const list = [];
+  if (src.fields) for (let i = 0, n = src.doc.countPages(); i < n; i++) {
+    const page = src.doc.loadPage(i), b = page.getBounds();
+    page.getWidgets().forEach((w, at) => {
+      if (w.isReadOnly() || w.isPushButton()) return;
+      const type = w.isText() ? "text" : w.isCheckbox() ? "check" : w.isRadioButton() ? "radio" : w.isChoice() ? "choice" : null;
+      if (!type) return;
+      const r = w.getBounds(), f = { page: i, at, type, name: w.getName(), label: w.getLabel(), rect: [r[0] - b[0], r[1] - b[1], r[2] - b[0], r[3] - b[1]], w: b[2] - b[0], h: b[3] - b[1] };
+      if (type === "text") Object.assign(f, { value: w.getValue(), multi: w.isMultiline(), max: w.getMaxLen(), secret: w.isPassword() });
+      else if (type === "choice") Object.assign(f, { value: w.getValue(), options: w.getOptions() });
+      else Object.assign(f, { on: onState(w), value: chosen(w) });
+      list.push(f);
+    });
+    page.destroy();
+  }
+  return (src.fieldList = list);
+}
+export function fields({ src, }) { return fieldsOf(sources.get(src)); }
+
+// Puts values into the fields of a document. Names no longer in `forms` go back to their original value.
+function fillForm(doc, src, forms, before = {}) {
+  const all = fieldsOf(src), touched = new Set();
+  const names = new Set([...Object.keys(forms), ...Object.keys(before)].filter((n) => forms[n] !== before[n]));
+  for (const name of names) {
+    const mine = all.filter((f) => f.name === name);
+    if (!mine.length) continue;
+    const box = mine[0].type === "check" || mine[0].type === "radio";
+    const want = name in forms ? forms[name] : box ? (mine.find((f) => f.value !== "Off")?.value ?? "Off") : mine[0].value;
+    mine.forEach((f) => touched.add(f.page));
+    if (box) {
+      const now = mine.map((f) => { const p = doc.loadPage(f.page), w = p.getWidgets()[f.at]; return { f, p, w, v: chosen(w) }; });
+      const hit = want === "Off" ? now.find((x) => x.v !== "Off") : now.find((x) => x.f.on === want && x.v === "Off");
+      if (hit) hit.w.toggle();
+      for (const x of now) {
+        // Some files forbid switching a radio group off by clicking; undo still has to be able to.
+        const v = x.f.on === want ? want : "Off", o = x.w.getObject();
+        if (chosen(x.w) !== v) o.put("AS", doc.newName(v));
+      }
+      if (want === "Off") { const o = now[0].w.getObject(), parent = o.get("Parent"), root = mine[0].type === "radio" && parent.isDictionary() ? parent : o; root.put("V", doc.newName("Off")); }
+    } else {
+      const p = doc.loadPage(mine[0].page), w = p.getWidgets()[mine[0].at];
+      if (mine[0].type === "choice") w.setChoiceValue(want); else w.setTextValue(want);
+    }
+  }
+  for (const i of touched) { const p = doc.loadPage(i); for (const w of p.getWidgets()) w.update(); p.update(); }
+}
+
+function displayList(src, index, edits, forms) {
+  const key = [index, hasEdits(edits) ? JSON.stringify(edits) : "", hasEdits(forms) ? JSON.stringify(forms) : ""].join("|");
+  let hit = src.lists.get(key);
+  if (hit) { src.lists.delete(key); src.lists.set(key, hit); return hit; }
+  const page = currentDoc(src, index, edits, forms).loadPage(index);
+  const b = page.getBounds();
+  hit = { list: page.toDisplayList(true), b };
+  page.destroy();
+  src.lists.set(key, hit);
+  if (src.lists.size > 6) {
+    const [k, old] = src.lists.entries().next().value;
+    old.list.destroy(); src.lists.delete(k);
+  }
+  return hit;
+}
+
+// Source display space -> display space after turning the page by rot.
+export function rotMatrix(rot, w, h) {
+  switch (norm(rot)) {
+    case 90: return [0, 1, -1, 0, h, 0];
+    case 180: return [-1, 0, 0, -1, w, h];
+    case 270: return [0, -1, 1, 0, 0, w];
+    default: return [1, 0, 0, 1, 0, 0];
+  }
+}
+
+export function render({ src, index, rot = 0, edits, forms, scale, clip }) {
+  const s = sources.get(src);
+  const { list, b } = displayList(s, index, edits, forms);
+  const w = b[2] - b[0], h = b[3] - b[1];
+  let m = cat(cat(Matrix.translate(-b[0], -b[1]), rotMatrix(rot, w, h)), Matrix.scale(scale, scale));
+  const turned = norm(rot) % 180 !== 0;
+  const full = [0, 0, Math.max(1, Math.round((turned ? h : w) * scale)), Math.max(1, Math.round((turned ? w : h) * scale))];
+  const box = clip ? [Math.max(0, clip[0]), Math.max(0, clip[1]), Math.min(full[2], clip[2]), Math.min(full[3], clip[3])].map(Math.round) : full;
+  const pix = new mupdf.Pixmap(ColorSpace.DeviceRGB, box, true);
+  pix.clear(255);
+  const dev = new mupdf.DrawDevice(Matrix.identity, pix);
+  list.run(dev, m);
+  dev.close(); dev.destroy();
+  const width = pix.getWidth(), height = pix.getHeight();
+  const data = new Uint8ClampedArray(pix.getPixels()).slice();
+  pix.destroy();
+  return { data, width, height };
+}
+
+/* ---------- reading text ---------- */
+
+const near = (x, y) => Math.round(x * 8) + "," + Math.round(y * 8);
+
+// Glyph ids and exact matrices as drawn, so text can be rewritten in its own font.
+function readGlyphs(page) {
+  const at = new Map(), byFont = new Map(), hidden = new Set();
+  const visit = (into, stroke) => (text, ...rest) => {
+    const ctm = rest.find((a) => Array.isArray(a) && a.length === 6);
+    text.walk({
+      showGlyph(font, trm, gid, uni) {
+        const m = cat(trm, ctm);
+        if (into) { into.add(near(m[4], m[5])); return; }
+        const sx = Math.hypot(m[0], m[1]), dx = m[0] / sx, dy = m[1] / sx, key = near(m[4], m[5]);
+        const old = at.get(key);
+        at.set(key, { gid, sx, sy: Math.abs(m[2] * dy - m[3] * dx), skew: m[2] * dx + m[3] * dy, stroke: stroke || (old && old.stroke) || false });
+        if (gid >= 0 && uni > 0) {
+          let f = byFont.get(font.pointer);
+          if (!f) byFont.set(font.pointer, (f = new Map()));
+          if (!f.has(uni)) f.set(uni, gid);
+        }
+      },
+    });
+  };
+  const dev = new mupdf.Device({ fillText: visit(null), strokeText: visit(null, true), clipText: visit(null), ignoreText: visit(hidden) });
+  page.runPageContents(dev, Matrix.identity);
+  dev.close(); dev.destroy();
+  return { at, byFont, hidden };
+}
+
+const fontKey = (f) => f.getName().replace(/^Type3.*/, "Type3");
+
+// Splits the page into short runs of text that share a font, size and colour.
+function readSegments(page) {
+  const glyphs = readGlyphs(page);
+  const segs = [];
+  let cur = null, dir = [1, 0], join = false;
+  const flush = () => {
+    if (cur) {
+      while (cur.chars.length && !cur.chars.at(-1).c.trim()) cur.chars.pop();
+      if (cur.chars.length && !cur.hidden) segs.push(cur);
+    }
+    cur = null;
+  };
+  const st = page.toStructuredText("preserve-whitespace");
+  // If this page writes real spaces, a space that was never drawn means separate pieces (such as table cells).
+  let real = 0, fake = 0;
+  st.walk({ onChar(c, o) { if (!c.trim()) glyphs.at.has(near(o[0], o[1])) ? real++ : fake++; } });
+  const splitFake = real >= fake;
+  st.walk({
+    beginLine(_b, wmode, d) { flush(); join = false; dir = wmode ? null : d; },
+    endLine() { flush(); },
+    onChar(c, o, font, size, quad, color) {
+      if (!dir) return;
+      const g = glyphs.at.get(near(o[0], o[1]));
+      const col = color.map((v) => Math.round(v * 255));
+      const adv = (quad[2] - quad[0]) * dir[0] + (quad[3] - quad[1]) * dir[1];
+      const along = o[0] * dir[0] + o[1] * dir[1];
+      const blank = !c.trim();
+      if (cur) {
+        const gap = along - cur.end;
+        const same = blank || ((font.pointer === cur.font.pointer || fontKey(font) === fontKey(cur.font)) && Math.abs(size - cur.size) < 0.1 && col.join() === cur.color.join());
+        const wide = !blank && along - cur.ink > size * (cur.fake ? (splitFake ? 0.12 : 0.6) : 1.1);
+        const far = wide || gap > size * 1.2 || gap < -size * 0.8;
+        if (!same || far) { flush(); join = !far; }
+      }
+      if (!cur) {
+        if (blank) return;
+        cur = { font, size, color: col, dir, origin: o, chars: [], sx: g ? g.sx : size, sy: g ? g.sy : size, skew: g && Math.abs(g.skew) > 0.02 * g.sy ? g.skew : 0, stroke: !!(g && g.stroke), join, hidden: glyphs.hidden.has(near(o[0], o[1])) };
+      } else if (cur.chars.length && !blank && cur.chars.at(-1).c.trim() && along - cur.end > size * 0.18) {
+        cur.chars.push({ c: " ", virtual: true, along: cur.end });
+      }
+      const prev = cur.chars.at(-1);
+      const ch = { c: blank ? " " : c, along, adv, g, brk: !prev || prev.c === " ", cx: (quad[0] + quad[2] + quad[4] + quad[6]) / 4, cy: (quad[1] + quad[3] + quad[5] + quad[7]) / 4 };
+      if (prev) prev.next = ch;
+      cur.chars.push(ch);
+      cur.end = along + adv;
+      if (!blank) { cur.ink = cur.end; cur.fake = false; } else if (!g) cur.fake = true;
+    },
+  });
+  flush();
+  st.destroy();
+  segs.forEach((s, i) => {
+    s.id = i;
+    s.text = s.chars.map((c) => c.c).join("");
+    const last = s.chars.at(-1), first = s.chars[0];
+    s.width = Math.max(1, last.along + last.adv - first.along);
+  });
+  return { segs, glyphs };
+}
+
+function runsOf(p) {
+  const out = [];
+  for (const c of p.chars) {
+    const f = fallbackName(c.seg.font), k = (f.bold ? "b" : "") + (f.italic ? "i" : "") + (c.u ? "u" : ""), last = out.at(-1);
+    if (last && (last[1] === k || (c.c === " " && !last[1].includes("u")))) last[0] += c.c; else out.push([c.c, k]);
+  }
+  return out;
+}
+const angleOf = (m, d) => (Math.atan2(m[1] * d[0] + m[3] * d[1], m[0] * d[0] + m[2] * d[1]) * 180) / Math.PI;
+
+// Lines as they are on the page now (to select, copy and find), and paragraphs (to edit).
+export function text({ src, index, rot = 0, edits, forms }) {
+  const s = sources.get(src);
+  const page = currentDoc(s, index, edits, forms).loadPage(index);
+  const b = page.getBounds();
+  const m = cat(Matrix.translate(-b[0], -b[1]), rotMatrix(rot, b[2] - b[0], b[3] - b[1]));
+  const lines = readSegments(page).segs.map((g) => {
+    const o = pt(m, ...g.origin), f = fallbackName(g.font);
+    return { text: g.text, x: o[0], y: o[1], angle: angleOf(m, g.dir), width: g.width, size: g.sy, family: f.kind };
+  });
+  page.destroy();
+  const { blocks } = layoutPage(s, index, edits || {});
+  const paras = blocks.map((k) => {
+    const p = k.p, z = p.size * (k.laid?.k || 1), top = k.top0 + k.shift - z * 0.12;
+    const c = pt(m, ...xy(p.dir, k.u0, top));
+    const seg = p.chars[0].seg;
+    return { id: p.id, text: p.text, x: c[0], y: c[1] + (k.turn || 0), width: k.u1 - k.u0, height: k.bot + k.shift - top + z * 0.05, angle: angleOf(m, p.dir), size: p.size, color: seg.color, now: k.e || null, lines: p.lines.length, align: p.align, runs: runsOf(p) };
+  });
+  return { lines, paras };
+}
+
+/* ---------- changing text ---------- */
+
+function fallbackName(font) {
+  const n = font.getName();
+  const bold = font.isBold() || /bold|black|heavy|semibold|demi/i.test(n);
+  const italic = font.isItalic() || /italic|oblique/i.test(n);
+  let kind = "sans";
+  if (font.isMono() || /courier|mono|consol/i.test(n)) kind = "mono";
+  else if (!/arial|helvet|sans|calibri|carlito|verdana|tahoma|inter|segoe|roboto|lato|myriad|univers|frutiger|swiss|trebuchet|franklin|gill|futura|gothic|poppins|montserrat|aptos|corbel|candara|nimbussan/i.test(n) && (font.isSerif() || /times|georgia|serif|garamond|cambria|roman/i.test(n))) kind = "serif";
+  return { kind, bold, italic };
+}
+const BASE = {
+  sans: ["Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique"],
+  serif: ["Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic"],
+  mono: ["Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique"],
+};
+const baseFonts = new Map();
+function baseFont({ kind, bold, italic }) {
+  const name = BASE[kind][(bold ? 1 : 0) + (italic ? 2 : 0)];
+  if (!baseFonts.has(name)) baseFonts.set(name, new mupdf.Font(name));
+  return baseFonts.get(name);
+}
+
+const inkCache = new Map();
+// Trimmed-down fonts keep empty slots for letters they dropped; draw the glyph to see if it is really there.
+function glyphHasInk(font, gid) {
+  const key = font.pointer + ":" + gid;
+  if (inkCache.has(key)) return inkCache.get(key);
+  let ok = false;
+  try {
+    const pix = new mupdf.Pixmap(ColorSpace.DeviceGray, [0, 0, 48, 48], false);
+    pix.clear(255);
+    const dev = new mupdf.DrawDevice(Matrix.identity, pix);
+    const t = new mupdf.Text();
+    t.showGlyph(font, [24, 0, 0, -24, 10, 34], gid, 65);
+    dev.fillText(t, Matrix.identity, ColorSpace.DeviceGray, [0], 1);
+    dev.close();
+    ok = pix.getPixels().some((v) => v < 200);
+    pix.destroy();
+  } catch { ok = false; }
+  inkCache.set(key, ok);
+  return ok;
+}
+
+function encode(font, str, known) {
+  const out = [];
+  for (const ch of str) {
+    const u = ch.codePointAt(0);
+    let gid = known ? known.get(u) : undefined;
+    if (gid === undefined) {
+      gid = font.encodeCharacter(u);
+      if (ch === " ") { if (!gid) gid = -1; }
+      else if (!gid || !glyphHasInk(font, gid)) return { missing: ch };
+    }
+    out.push({ ch, gid, adv: gid < 0 ? 0.28 : font.advanceGlyph(gid) });
+  }
+  return { glyphs: out };
+}
+
+const reuse = new Map();
+let scratch = null;
+function reusable(font) {
+  if (!reuse.has(font.pointer)) {
+    let ok = true;
+    try { scratch ||= new mupdf.PDFDocument(); ok = scratch.addFont(font).get("DescendantFonts", 0).isDictionary(); } catch { ok = false; }
+    reuse.set(font.pointer, ok);
+  }
+  return reuse.get(font.pointer);
+}
+
+function chooseFont(str, own, known, style) {
+  if (own && reusable(own)) {
+    // Type 3 fonts are drawings, not font files, and can't be reused.
+    const r = known && known.size ? encode(own, str, known) : { missing: "" };
+    if (r.glyphs) return { font: own, glyphs: r.glyphs, own: true };
+  }
+  const font = baseFont(style);
+  const r = encode(font, str, null);
+  if (r.glyphs) return { font, glyphs: r.glyphs, own: false };
+  throw new Error(`The character “${r.missing}” can't be written with the built-in fonts.`);
+}
+
+function resourcesOf(doc, obj) {
+  let r = obj.get("Resources");
+  if (!r.isDictionary()) {
+    r = obj.getInheritable("Resources");
+    r = r.isDictionary() ? r : doc.newDictionary();
+    obj.put("Resources", r);
+    r = obj.get("Resources");
+  }
+  return r;
+}
+let nameSeq = 0;
+function addResource(doc, obj, kind, ref) {
+  const r = resourcesOf(doc, obj);
+  if (!r.get(kind).isDictionary()) r.put(kind, doc.newDictionary());
+  const dict = r.get(kind);
+  let name;
+  do name = "PdW" + ++nameSeq; while (!dict.get(name).isNull());
+  dict.put(name, ref);
+  return name;
+}
+function appendContent(doc, obj, body) {
+  const old = obj.get("Contents");
+  const arr = doc.newArray();
+  arr.push(doc.addStream("q\n", {}));
+  if (old.isArray()) old.forEach((o) => arr.push(o));
+  else if (!old.isNull()) arr.push(old);
+  arr.push(doc.addStream("\nQ\n" + body, {}));
+  obj.put("Contents", arr);
+}
+
+const fontRefs = new WeakMap();
+function fontRef(doc, font, glyphs) {
+  let m = fontRefs.get(doc);
+  if (!m) fontRefs.set(doc, (m = new Map()));
+  if (!m.has(font.pointer)) m.set(font.pointer, { ref: doc.addFont(font), keep: font, uni: new Map() });
+  const f = m.get(font.pointer);
+  // Trimmed fonts don't know which letter each shape is, so record it: keeps the text searchable and copyable.
+  let grew = false;
+  for (const g of glyphs) if (g.gid >= 0 && !f.uni.has(g.gid)) { f.uni.set(g.gid, g.ch); grew = true; }
+  if (grew) {
+    const hex = (n) => n.toString(16).padStart(4, "0");
+    const rows = [...f.uni].map(([gid, ch]) => `<${hex(gid)}> <${[...Array(ch.length)].map((_, i) => hex(ch.charCodeAt(i))).join("")}>`);
+    let body = "";
+    for (let i = 0; i < rows.length; i += 100) { const part = rows.slice(i, i + 100); body += `${part.length} beginbfchar\n${part.join("\n")}\nendbfchar\n`; }
+    const map = `/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <ffff>\nendcodespacerange\n${body}endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n`;
+    if (f.cmap) f.cmap.writeStream(map); else f.ref.put("ToUnicode", (f.cmap = doc.addStream(map, {})));
+  }
+  return f.ref;
+}
+
+// PDF operators for one run of glyphs. `m` maps text space (1 unit = 1 em) to PDF space.
+function showRun(fontName, glyphs, m, color, tc = 0, wordExtra = 0) {
+  let tj = "[", w = 0;
+  for (const g of glyphs) {
+    if (g.gid >= 0) tj += "<" + g.gid.toString(16).padStart(4, "0") + ">";
+    const extra = tc + (g.ch === " " ? wordExtra : 0) + (g.gid < 0 ? g.adv : 0);
+    if (extra) tj += num(-extra * 1000);
+    w += g.adv + tc + (g.ch === " " ? wordExtra : 0);
+  }
+  return { ops: `q BT ${color.map((c) => num(c / 255)).join(" ")} rg 0 Tr 0 Tc 0 Tw 100 Tz 0 Ts /${fontName} 1 Tf ${cm(m)} Tm ${tj}] TJ ET Q\n`, width: w };
+}
+
+const median = (a) => a.slice().sort((x, y) => x - y)[a.length >> 1];
+
+/* ---------- paragraphs ----------
+   Text is edited a paragraph at a time. Positions are kept as (u, v): u runs along the line of
+   writing and v runs down the page from line to line, so turned text works the same way. */
+
+const uv = (d, x, y) => [x * d[0] + y * d[1], y * d[0] - x * d[1]];
+const xy = (d, u, v) => [u * d[0] - v * d[1], u * d[1] + v * d[0]];
+const BULLET = /^\s*([•‣●○▪■◦·*–-]\s|\(?\d{1,3}[.)]\s|\(?[A-Za-z][.)]\s|\(?[ivx]{1,4}[.)]\s)/;
+
+// Every straight edge and occupied band drawn on the page (table borders, boxes, pictures).
+function readGraphics(page) {
+  const lines = [], busy = [], images = [];
+  const see = (path, ctm) => {
+    let sx = 0, sy = 0, px = 0, py = 0;
+    const seg = (x, y) => { lines.push([px, py, x, y]); px = x; py = y; };
+    path.walk({
+      moveTo(x, y) { [px, py] = pt(ctm, x, y); sx = px; sy = py; },
+      lineTo(x, y) { seg(...pt(ctm, x, y)); },
+      curveTo(a, b, c, d, x, y) {
+        const p = [[px, py], pt(ctm, a, b), pt(ctm, c, d), pt(ctm, x, y)];
+        busy.push([Math.min(...p.map((q) => q[0])), Math.min(...p.map((q) => q[1])), Math.max(...p.map((q) => q[0])), Math.max(...p.map((q) => q[1]))]);
+        [px, py] = p[3];
+      },
+      closePath() { seg(sx, sy); },
+    });
+  };
+  const mat = (a) => a.find((q) => Array.isArray(q) && q.length === 6);
+  const image = (_i, ...r) => { const m = mat(r), p = [[0, 0], [1, 0], [0, 1], [1, 1]].map((q) => pt(m, ...q)); images.push([Math.min(...p.map((q) => q[0])), Math.min(...p.map((q) => q[1])), Math.max(...p.map((q) => q[0])), Math.max(...p.map((q) => q[1]))]); };
+  const dev = new mupdf.Device({ fillPath: (p, ...r) => see(p, mat(r)), strokePath: (p, ...r) => see(p, mat(r)), fillImage: image, fillImageMask: image });
+  page.runPageContents(dev, Matrix.identity);
+  dev.close(); dev.destroy();
+  return { lines, busy, images };
+}
+
+// Horizontal and vertical edges as seen by text written in direction d.
+function rulesFor(g, d) {
+  const H = [], V = [];
+  const add = (x0, y0, x1, y1) => {
+    const [a, b] = uv(d, x0, y0), [c, e] = uv(d, x1, y1);
+    if (Math.abs(b - e) < 0.6 && Math.abs(a - c) > 6) H.push({ v: (b + e) / 2, a: Math.min(a, c), b: Math.max(a, c) });
+    else if (Math.abs(a - c) < 0.6 && Math.abs(b - e) > 4) V.push({ u: a, a: Math.min(b, e), b: Math.max(b, e) });
+  };
+  for (const l of g.lines) add(...l);
+  for (const [x0, y0, x1, y1] of g.images) { add(x0, y0, x1, y0); add(x0, y1, x1, y1); add(x0, y0, x0, y1); add(x1, y0, x1, y1); }
+  return { H, V };
+}
+
+// A border under a line of text, as opposed to the text's own underline.
+const isBorder = (r, v, z, u0, u1) => r.v > v + z * 0.32 || (r.v > v + z * 0.05 && r.a < u0 - 0.4 && r.b > u1 + 0.4);
+
+function analyse(src, index) {
+  src.flow ||= new Map();
+  let A = src.flow.get(index);
+  if (A) return A;
+  const page = src.doc.loadPage(index);
+  const { segs, glyphs } = readSegments(page);
+  const graphics = readGraphics(page);
+  const b = page.getBounds();
+  for (const s of segs) spacing(s, glyphs);
+  const rules = new Map();
+  const ruleOf = (d) => { const k = d.map((x) => x.toFixed(3)).join(); if (!rules.has(k)) rules.set(k, rulesFor(graphics, d)); return rules.get(k); };
+
+  const lines = [];
+  for (const s of segs) {
+    const [u, v] = uv(s.dir, ...s.origin);
+    s.u = u; s.v = v;
+    let L = s.join && lines.at(-1);
+    if (L && Math.abs(L.v - v) < s.sy * 0.4) {
+      if (u - L.u1 > s.sy * 0.12) L.chars.push({ c: " ", seg: s, virtual: true });
+      L.u1 = u + s.width; L.size = Math.max(L.size, s.sy);
+    } else lines.push((L = { u0: u, u1: u + s.width, v, size: s.sy, dir: s.dir, chars: [] }));
+    s.chars.forEach((c, i) => { c.seg = s; L.chars.push(c); });
+  }
+  const paras = [];
+  for (const L of lines) {
+    L.text = L.chars.map((c) => c.c).join("");
+    const P = paras.at(-1), last = P?.lines.at(-1);
+    let ok = false;
+    if (P && Math.abs(P.dir[0] - L.dir[0]) + Math.abs(P.dir[1] - L.dir[1]) < 0.01 && Math.abs(L.size - last.size) < last.size * 0.06 && !BULLET.test(L.text)) {
+      const step = L.v - last.v, z = L.size;
+      const lead = P.lines.length > 1 ? P.lead : step;
+      const first = P.lines[0], rest = P.lines[1] || L;
+      const left = P.lines.length > 1 ? Math.abs(L.u0 - rest.u0) < z * 0.6 : L.u0 < first.u0 + z * (BULLET.test(first.text) ? 3.5 : 0.6) && L.u0 > first.u0 - z * 4;
+      const mid = (l) => (l.u0 + l.u1) / 2;
+      const centred = P.lines.every((l) => Math.abs(mid(l) - mid(L)) < z * 0.4) && [...P.lines, L].some((l) => Math.abs(l.u0 - L.u0) > z * 0.8);
+      const crossed = ruleOf(L.dir).H.some((r) => isBorder(r, last.v, z, last.u0, last.u1) && r.v < L.v - z * 0.5 && r.a < Math.min(last.u1, L.u1) && r.b > Math.max(last.u0, L.u0));
+      ok = step > z * 0.9 && step < z * 1.8 && Math.abs(step - lead) < z * 0.12 && (left || centred) && !crossed;
+    }
+    if (ok) { P.lines.push(L); P.lead = (L.v - P.lines[0].v) / (P.lines.length - 1); }
+    else paras.push({ dir: L.dir, lines: [L], lead: 0 });
+  }
+  // Lines that end early on purpose (addresses, lists, title blocks) are not one flowing paragraph.
+  const out = [];
+  for (const P of paras) {
+    const wide = Math.max(...P.lines.map((l) => l.u1)), narrow = Math.min(...P.lines.map((l) => l.u0));
+    let cur = [];
+    const ends = P.lines.map((L, i) => {
+      const next = P.lines[i + 1];
+      return !next || wide - narrow < L.size * 12 || (() => {
+        const w = next.chars.findIndex((c) => c.c === " ");
+        const word = (w < 0 ? next.u1 : next.chars[w].along ?? next.u1) - next.u0;
+        const room = Math.abs(L.u0 - narrow) > L.size * 0.8 && Math.abs((L.u0 + L.u1) / 2 - (wide + narrow) / 2) < L.size * 0.5 ? wide - narrow - (L.u1 - L.u0) : wide - L.u1;
+        return room > word + L.size * 0.9;
+      })();
+    });
+    // Mostly deliberate breaks: a list of short lines, so keep every line apart.
+    const list = P.lines.length > 2 && ends.slice(0, -1).filter(Boolean).length * 2 >= P.lines.length - 1;
+    P.lines.forEach((L, i) => {
+      cur.push(L);
+      if (list || ends[i]) { out.push(finish(cur, P)); cur = []; }
+    });
+  }
+  function finish(ls, P) {
+    const z = ls[0].size, d = P.dir, n = ls.length;
+    const p = { dir: d, lines: ls, size: z, u0: Math.min(...ls.map((l) => l.u0)), u1: Math.max(...ls.map((l) => l.u1)), lead: n > 1 ? (ls[n - 1].v - ls[0].v) / (n - 1) : P.lead || z * 1.17 };
+    p.first = ls[0].u0; p.rest = n > 1 ? Math.min(...ls.slice(1).map((l) => l.u0)) : ls[0].u0;
+    p.top = ls[0].v - z * 0.8; p.bot = ls[n - 1].v + z * 0.22;
+    const mids = ls.map((l) => (l.u0 + l.u1) / 2);
+    p.centre = n > 1 && Math.max(...mids) - Math.min(...mids) < z * 0.5 && Math.max(...ls.map((l) => l.u0)) - p.u0 > z * 0.6 ? mids[0] : null;
+    p.justify = p.centre == null && n > 2 && ls.slice(0, -1).every((l) => Math.abs(l.u1 - p.u1) < z * 0.12) && ls.slice(0, -1).filter((l) => {
+      // Justified lines have stretched spaces; lines that merely end level do not.
+      const i = l.chars.findIndex((c, n) => c.c === " " && !c.virtual && l.chars[n + 1]?.along != null && l.chars[n + 1].seg === c.seg);
+      return i < 0 || Math.abs((l.chars[i + 1].along - l.chars[i].along) / l.chars[i].seg.sx - l.chars[i].seg.plainSpace) > 0.006;
+    }).length * 2 >= n - 1;
+    p.chars = [];
+    ls.forEach((l, i) => {
+      if (i && !/[-‐/]$/.test(ls[i - 1].text)) p.chars.push({ c: " ", seg: l.chars[0].seg, virtual: true });
+      p.chars.push(...l.chars);
+    });
+    p.text = p.chars.map((c) => c.c).join("");
+    p.id = l0id(ls[0]);
+    return p;
+  }
+  function l0id(l) { return l.chars[0].seg.id; }
+  // An underline is drawn as a separate thin line; tie it to its words so the two change together.
+  for (const p of out) {
+    p.under = [];
+    for (const l of p.lines) for (const r of ruleOf(p.dir).H) {
+      if (r.v < l.v + l.size * 0.02 || r.v > l.v + l.size * 0.32 || r.a < l.u0 - 1.5 || r.b > l.u1 + 1.5 || r.b - r.a < l.size * 0.8) continue;
+      p.under.push(r);
+      for (const c of l.chars) if (c.along != null && c.along >= r.a - 1 && c.along + c.adv <= r.b + 1.5) c.u = true;
+    }
+  }
+  out.forEach((p) => (p.limit = rightLimit(p, out, ruleOf(p.dir), b)));
+  out.forEach((p) => column(p, out, ruleOf(p.dir)));
+  A = { segs, glyphs, graphics, paras: out, b, ruleOf, inv: Matrix.invert(page.getTransform()) };
+  page.destroy();
+  src.flow.set(index, A);
+  if (src.flow.size > 8) src.flow.delete(src.flow.keys().next().value);
+  return A;
+}
+
+// How far right a paragraph may run: the table border, the next column, or the page margin.
+function rightLimit(p, all, rules, b) {
+  const corners = [[b[0], b[1]], [b[2], b[1]], [b[0], b[3]], [b[2], b[3]]].map((c) => uv(p.dir, ...c)[0]);
+  const lo = Math.min(...corners), hi = Math.max(...corners), z = p.size;
+  const same = all.filter((q) => Math.abs(q.dir[0] - p.dir[0]) + Math.abs(q.dir[1] - p.dir[1]) < 0.01);
+  const edge = Math.min(p.u0, ...same.map((q) => q.u0)) - lo;
+  let R = Math.max(hi - Math.max(edge, 12), Math.min(hi - 12, Math.max(...same.map((q) => q.u1))));
+  const crosses = (r) => r.a < p.bot - z * 0.3 && r.b > p.top + z * 0.3;
+  const leftRule = Math.max(-1e9, ...rules.V.filter((r) => crosses(r) && r.u <= p.u0 + 1).map((r) => r.u));
+  const pad = Math.min(8, Math.max(2, p.u0 - leftRule));
+  for (const r of rules.V) if (crosses(r) && r.u > p.u1 - 1) R = Math.min(R, r.u - pad);
+  for (const q of same) if (q !== p && q.top < p.bot - 1 && q.bot > p.top + 1 && q.u0 > p.u1) R = Math.min(R, q.u0 - z * 0.8);
+  const n = p.lines.length;
+  p.wide = Math.max(R, p.u1);
+  if (p.justify) R = p.u1;
+  else if (n > 1 && p.centre == null) {
+    // Where the original broke its lines says how wide it really was.
+    for (let i = 0; i + 1 < n; i++) {
+      const nx = p.lines[i + 1], w = nx.chars.findIndex((c) => c.c === " ");
+      const word = (w < 0 ? nx.u1 : nx.chars[w].along ?? nx.u1) - nx.u0;
+      R = Math.min(R, p.lines[i].u1 + z * 0.25 + word - 0.1);
+    }
+  }
+  return Math.max(R, p.u1);
+}
+
+// The column a paragraph sits in, and whether it is set left, centred, right or justified.
+function column(p, all, rules) {
+  const z = p.size, n = p.lines.length;
+  let L = p.u0, R = p.justify ? p.u1 : p.wide;
+  if (p.centre != null) L = Math.min(p.u0, 2 * p.centre - R);
+  else if (n === 1) {
+    const near = (q) => Math.abs(q.dir[0] - p.dir[0]) + Math.abs(q.dir[1] - p.dir[1]) < 0.01;
+    const wall = Math.max(-1e9, ...rules.V.filter((r) => r.a < p.bot - z * 0.3 && r.b > p.top + z * 0.3 && r.u <= p.u0 + 1).map((r) => r.u));
+    const host = all.filter((q) => q !== p && near(q) && q.lines.length > 1 && q.u0 <= p.u0 + 1 && q.u1 >= p.u1 - 1).sort((a, b) => Math.abs(a.top - p.top) - Math.abs(b.top - p.top))[0];
+    L = Math.min(p.u0, host && host.u0 > wall ? host.u0 : Math.min(...all.filter(near).filter((q) => q.u0 > wall).map((q) => q.u0)));
+    if (wall > -1e9 && host == null && L - wall > z) L = Math.min(p.u0, wall + 5);
+    for (const q of all) if (q !== p && near(q) && q.top < p.bot - 1 && q.bot > p.top + 1 && q.u1 < p.u0) L = Math.max(L, q.u1 + z * 0.8);
+  }
+  p.col = [L, R];
+  p.align = p.justify ? "justify" : p.centre != null ? "center" : "left";
+  if (n === 1 && p.u0 - L > z * 1.5) {
+    if (Math.abs((p.u0 + p.u1) / 2 - (L + R) / 2) < z * 0.8) p.align = "center";
+    else if (R - p.u1 < z * 0.6) p.align = "right";
+  }
+}
+
+// Letter and word spacing as used in the original, in em.
+function spacing(s, glyphs) {
+  const known = glyphs.byFont.get(s.font.pointer);
+  const extra = [], gaps = [];
+  for (let i = 0; i + 1 < s.chars.length; i++) {
+    const a = s.chars[i], b = s.chars[i + 1];
+    if (a.virtual || b.virtual) continue;
+    if (a.c === " ") { if (b.c !== " ") gaps.push((b.along - a.along) / s.sx); continue; }
+    if (a.g) extra.push((b.along - a.along) / s.sx - s.font.advanceGlyph(a.g.gid));
+  }
+  const m = extra.length > 2 ? median(extra) : 0;
+  s.tc = Math.abs(m) > 0.015 && Math.abs(m) < 1 ? m : 0;
+  const sp = known?.get(32);
+  const plain = sp !== undefined ? s.font.advanceGlyph(sp) + s.tc : 0.27;
+  s.space = gaps.length ? Math.min(median(gaps), Math.max(plain * 2.2, 0.5)) : plain;
+  s.plainSpace = sp !== undefined ? plain : Math.min(s.space, 0.3);
+}
+
+const styleOf = (s) => s.want || fallbackName(s.font);
+const family = (n) => n.replace(/^[A-Z]{6}\+/, "").replace(/[-, ]?(bold|italic|oblique|regular|roman|medium|semi|demi|mt|ps)+/gi, "").toLowerCase();
+// The same text style in bold or italic: from the PDF's own fonts when it has one, else a built-in match.
+function variant(seg, bold, italic, A) {
+  const own = styleOf(seg);
+  if (own.bold === bold && own.italic === italic) return seg;
+  seg.variants ||= {};
+  const key = (bold ? "b" : "") + (italic ? "i" : "") + "_";
+  if (!seg.variants[key]) {
+    const name = family(seg.font.getName());
+    const twin = A.segs.find((s) => { const f = fallbackName(s.font); return f.bold === bold && f.italic === italic && family(s.font.getName()) === name && reusable(s.font); });
+    const want = { kind: own.kind, bold, italic };
+    const font = twin ? twin.font : baseFont(want);
+    const sp = twin ? A.glyphs.byFont.get(font.pointer)?.get(32) : font.encodeCharacter(32);
+    const space = sp ? font.advanceGlyph(sp) : 0.27;
+    seg.variants[key] = { ...seg, font, want, tc: 0, stroke: false, skew: 0, space, plainSpace: space };
+  }
+  return seg.variants[key];
+}
+
+const styleKey = (s) => [s.sx, s.sy, s.skew, s.stroke, s.color].join();
+
+// One word -> glyphs in its own font where possible, else a close match for that word only.
+function setWord(word, A, notes) {
+  const seg = word[0].seg;
+  if (word.every((c) => c.g && c.g.gid >= 0 && reusable(c.seg.font))) {
+    return word.map((c, i) => {
+      const n = word[i + 1], s = c.seg, adv = s.font.advanceGlyph(c.g.gid);
+      const exact = n && n.along != null && n.seg === s && (c.src || c).next === (n.src || n) ? (n.along - c.along) / s.sx : adv + s.tc;
+      return { u: c.u, ch: c.c, font: s.font, gid: c.g.gid, adv, du: exact, seg: s };
+    });
+  }
+  const out = [];
+  for (let i = 0; i < word.length; ) { // a word can change style half way
+    let j = i; while (j < word.length && word[j].seg === word[i].seg) j++;
+    const s = word[i].seg;
+    const r = chooseFont(word.slice(i, j).map((c) => c.c).join(""), s.font, A.glyphs.byFont.get(s.font.pointer), styleOf(s));
+    if (!r.own) notes.swapped = true;
+    out.push(...r.glyphs.map((g, n) => ({ u: word[i + n]?.u, ch: g.ch, font: r.font, gid: g.gid, adv: g.adv, du: g.adv + (r.own ? s.tc : 0), seg: s })));
+    i = j;
+  }
+  return out;
+}
+function spaceGlyph(seg, A) {
+  const own = reusable(seg.font) ? A.glyphs.byFont.get(seg.font.pointer)?.get(32) : undefined;
+  if (own !== undefined) return { ch: " ", font: seg.font, gid: own, adv: seg.font.advanceGlyph(own), seg };
+  const f = baseFont(styleOf(seg)), gid = f.encodeCharacter(32);
+  return { ch: " ", font: f, gid, adv: f.advanceGlyph(gid), seg };
+}
+
+// Carries the original look of each word over to the new text.
+function restyle(p, e, A) {
+  const text = e.text;
+  const flags = e.runs && e.runs.flatMap(([t, f]) => Array(t.length).fill(f));
+  const words = (chars) => { const o = []; let w = []; for (const c of chars) { if (/\s/.test(c.c)) { if (w.length) o.push(w); w = []; } else w.push(c); } if (w.length) o.push(w); return o; };
+  const old = words(p.chars), str = (w) => w.map((c) => c.c).join("");
+  const olds = old.map(str);
+  let from = 0;
+  const starts = [];
+  const rows = text.split("\n").map((r) => { const w = [...r.matchAll(/\S+/g)]; w.forEach((x) => starts.push(from + x.index)); from += r.length + 1; return w.map((x) => x[0]); });
+  const news = rows.flat();
+  const n = olds.length, m = news.length;
+  let a = 0, z = 0;
+  while (a < n && a < m && olds[a] === news[a]) a++;
+  while (z < n - a && z < m - a && olds[n - 1 - z] === news[m - 1 - z]) z++;
+  const map = new Array(m).fill(-1);
+  for (let i = 0; i < a; i++) map[i] = i;
+  for (let i = 0; i < z; i++) map[m - 1 - i] = n - 1 - i;
+  const N = n - a - z, M = m - a - z;
+  if (N && M && N * M < 4e6) {
+    const T = Array.from({ length: N + 1 }, () => new Uint16Array(M + 1));
+    for (let i = N - 1; i >= 0; i--) for (let j = M - 1; j >= 0; j--) T[i][j] = olds[a + i] === news[a + j] ? T[i + 1][j + 1] + 1 : Math.max(T[i + 1][j], T[i][j + 1]);
+    for (let i = 0, j = 0; i < N && j < M; ) { if (olds[a + i] === news[a + j]) { map[a + j] = a + i; i++; j++; } else if (T[i + 1][j] >= T[i][j + 1]) i++; else j++; }
+  }
+  const used = new Set(map);
+  let prev = -1, k = 0;
+  // Bold, italic and underline chosen in the editor win over the look of the old word.
+  const dress = (chars, at) => {
+    if (!flags) return chars;
+    let i = at;
+    return chars.map((c) => {
+      const f = flags[i] || ""; i += c.c.length;
+      const seg = variant(c.seg, f.includes("b"), f.includes("i"), A), u = f.includes("u");
+      return seg === c.seg ? { ...c, u, src: c.src || c } : { c: c.c, seg, u };
+    });
+  };
+  return rows.map((r) => r.map((w) => {
+    const pos = starts[k], at = map[k++];
+    if (at >= 0) { prev = at; return dress(old[at], pos); }
+    let like = prev + 1 < n && !used.has(prev + 1) ? prev + 1 : Math.max(0, prev);
+    if (prev + 1 < n && !used.has(prev + 1)) prev++;
+    const model = old[like] || [p.chars[0]];
+    return dress([...w].map((c, i) => ({ c, seg: model[Math.min(i, model.length - 1)].seg })), pos);
+  }));
+}
+
+// Breaks a paragraph into lines again. Returns lines of placed glyphs.
+function setParagraph(p, e, A, notes) {
+  const k = e.size ? e.size / p.size : 1;
+  const rows = restyle(p, e, A);
+  const align = e.align || p.align, kept = align === p.align;
+  // Untouched alignment keeps the original's own edges; a new one uses the full column.
+  let [L, R] = p.col, first = L, rest = L;
+  if (kept && align === "center" && p.centre != null) { const half = Math.max((p.u1 - p.u0) / 2, Math.min(p.centre - L, R - p.centre)); L = first = rest = p.centre - half; R = p.centre + half; }
+  else if (align === "left" || align === "justify") { if (p.align === "left" || p.align === "justify") { first = p.first; rest = p.rest; } if (kept || (p.align === "justify" && align === "left")) R = p.limit; }
+  const just = align === "justify", lines = [], lead = p.lead * k;
+  for (const row of rows) {
+    let line = null;
+    const begin = () => { line = { words: [], w: 0, first: !lines.length }; lines.push(line); };
+    begin();
+    for (const word of row) {
+      const g = setWord(word, A, notes);
+      const w = g.reduce((t, x) => t + x.du * x.seg.sx * k, 0);
+      const last = line.words.at(-1);
+      const s = last && last.g.at(-1).seg;
+      const gap = last ? (just || p.justify ? s.plainSpace : s.space) * s.sx * k : 0;
+      if (last && line.w + gap + w > R - (line.first ? first : rest) + p.size * 0.03) { line.soft = true; begin(); line.words.push({ g, w, gap: 0 }); line.w = w; }
+      else { line.words.push({ g, w, gap }); line.w += gap + w; }
+    }
+  }
+  while (lines.length > 1 && !lines.at(-1).words.length) lines.pop();
+  lines.forEach((l, i) => {
+    let u = l.first ? first : rest;
+    if (align === "center") u = Math.max(Math.min(L, p.u0), (L + R) / 2 - l.w / 2);
+    if (align === "right") u = Math.max(Math.min(L, p.u0), R - l.w);
+    const gaps = l.words.length - 1;
+    const add = just && l.soft && gaps ? (R - u - l.w) / gaps : 0;
+    l.glyphs = []; l.u = u; l.v = p.lines[0].v + i * lead;
+    l.words.forEach((w, n) => {
+      l.glyphs.push(...w.g);
+      const next = l.words[n + 1];
+      if (next) { const sp = spaceGlyph(w.g.at(-1).seg, A); l.glyphs.push({ ...sp, u: w.g.at(-1).u && next.g[0].u, du: (next.gap + add) / (sp.seg.sx * k) }); }
+    });
+    l.end = u + l.w + add * gaps;
+  });
+  return { lines, k, lead };
+}
+
+// The original lines of a paragraph, as glyphs, for moving it without changing it.
+function keepParagraph(p, A, notes) {
+  return { k: 1, lead: p.lead, lines: p.lines.map((L) => {
+    const glyphs = [];
+    let word = [];
+    const close = (next) => {
+      if (!word.length) return;
+      const g = setWord(word, A, {});
+      const start = word[0].along, w = g.reduce((t, x) => t + x.du * x.seg.sx, 0);
+      glyphs.push(...g);
+      if (next) { const sp = spaceGlyph(word.at(-1).seg, A); glyphs.push({ ...sp, u: word.at(-1).u && next.u, du: (next.along - start - w) / sp.seg.sx }); }
+      word = [];
+    };
+    for (const c of L.chars) { if (c.c === " ") continue; if (word.length && c.brk) close(c); word.push(c); }
+    close(null);
+    return { u: L.u0, v: L.v, end: L.u1, glyphs };
+  }) };
+}
+
+// Works out the whole page after all edits: what to remove, what to write where, and what must make room.
+function layoutPage(src, index, edits, noRoom) {
+  const A = analyse(src, index);
+  const notes = { swapped: false, full: false };
+  const blocks = A.paras.map((p) => {
+    const e = edits[p.id];
+    const b = { p, e, top0: p.top, old: p.bot, bot: p.bot, u0: p.u0, u1: p.u1, shift: 0, laid: null };
+    if (e) {
+      if (e.text.trim()) {
+        b.laid = setParagraph(p, e, A, notes);
+        const z = p.size * b.laid.k;
+        b.bot = b.laid.lines.at(-1).v + z * 0.22;
+        b.u0 = Math.min(...b.laid.lines.map((l) => l.u)); b.u1 = Math.max(...b.laid.lines.map((l) => l.end));
+        if (z > p.size) { const d = (z - p.size) * 0.8; b.bot += d; for (const l of b.laid.lines) l.v += d; }
+      } else { b.laid = { lines: [], k: 1 }; b.bot = b.top0; }
+    }
+    return b;
+  });
+  const missing = Object.keys(edits).some((id) => !A.paras.some((p) => p.id === +id));
+  if (missing) throw new Error("That text could not be found on the page any more.");
+  const ops = [];
+  const H = new Map();
+  const rulesNow = (d) => { const k = d.map((x) => x.toFixed(3)).join(); if (!H.has(k)) H.set(k, A.ruleOf(d).H.map((r) => ({ ...r }))); return H.get(k); };
+  const upright = (d) => Math.abs(d[0] - 1) < 0.001 && Math.abs(d[1]) < 0.001;
+  // Vertical bands that hold something other than upright lines.
+  const bands = [...A.graphics.lines.filter((l) => Math.abs(l[0] - l[2]) > 0.6).map((l) => [Math.min(l[1], l[3]), Math.max(l[1], l[3])]), ...A.graphics.busy.map((g) => [g[1], g[3]]), ...A.graphics.images.map((g) => [g[1], g[3]])];
+  const top = (b) => b.top0 + b.shift, was = (b) => b.old + b.shift, now = (b) => b.bot + b.shift;
+
+  for (const E of blocks.filter((b) => b.e && b.laid.lines.length && b.bot > b.old + 0.2).sort((a, b) => a.top0 - b.top0)) {
+    const d = E.p.dir, z = E.p.size;
+    const over = (a, b) => Math.min(a.u0, a.p.u0) < b.u1 - 1 && Math.max(a.u1, a.p.u1) > b.u0 + 1;
+    const base = E.p.lines.at(-1).v + E.shift;
+    const wall = Math.min(1e9, ...rulesNow(d).filter((r) => isBorder(r, base, z, E.p.lines.at(-1).u0, E.p.lines.at(-1).u1) && Math.min(r.b, E.u1) - Math.max(r.a, E.u0) > (E.u1 - E.u0) * 0.3).map((r) => r.v));
+    const cell = blocks.filter((b) => b !== E && Math.abs(b.p.dir[0] - d[0]) + Math.abs(b.p.dir[1] - d[1]) < 0.01 && top(b) > was(E) - z * 0.35 && top(b) < wall && over(b, E)).sort((a, b) => top(a) - top(b));
+    const inCell = new Set([E, ...cell]);
+    const pageBottom = Math.max(...[[A.b[0], A.b[1]], [A.b[2], A.b[1]], [A.b[0], A.b[3]], [A.b[2], A.b[3]]].map((c) => uv(d, ...c)[1]));
+    let floorWas = was(E), floor = now(E), lowest = was(E);
+    const row = [];
+    for (const b of cell) {
+      const t = top(b), gap = Math.max(0, t - floorWas), keep = Math.min(gap, E.p.lead * 0.5);
+      const need = floor + keep - t;
+      if (need <= 0.05) break;
+      row.push([b, need]); lowest = Math.max(lowest, was(b));
+      floorWas = was(b); floor = now(b) + need;
+    }
+    for (const [b, n] of row) b.shift += n;
+    if (wall < 1e9) {
+      const pad = Math.min(wall - lowest, z * 0.35), h = floor + pad - wall;
+      if (h > 0.3 && !(upright(d) && !noRoom && makeRoom(wall, h, inCell))) notes.full = true;
+    } else if (floor > pageBottom - 8) notes.full = true;
+  }
+
+  // The box is full: slide everything below it down, into the next empty band on the page.
+  function makeRoom(wall, h, inCell) {
+    let c1 = wall - 0.7;
+    // Borders are often drawn as thin bars or double lines: cut above the whole bundle.
+    for (let again = true; again; ) { again = false; for (const q of bands) if (q[1] - q[0] < 0.7 && q[0] < c1 + 0.5 && q[0] > c1 - 1.2) { c1 = q[0] - 0.7; again = true; } }
+    if (bands.some((q) => q[0] < c1 - 0.2 && q[1] > c1 + 0.2)) return false;
+    const taken = [...bands.map((q) => [q[0] - 0.8, q[1] + 0.8]), ...blocks.filter((b) => !inCell.has(b)).map((b) => { const p = b.p, c = [xy(p.dir, b.u0, top(b)), xy(p.dir, b.u1, now(b)), xy(p.dir, b.u0, now(b)), xy(p.dir, b.u1, top(b))].map((q) => q[1]); return [Math.min(...c), Math.max(...c)]; })].filter((q) => q[1] > c1).sort((a, b) => a[0] - b[0]);
+    let c2 = c1 + 1.4, found = false;
+    for (const q of taken) { if (q[0] - c2 > h + 1) { found = true; break; } c2 = Math.max(c2, q[1]); }
+    if (!found && A.b[3] - 10 - c2 < h) return false;
+    c2 += 0.4;
+    for (const q of bands) if (q[0] > c1 && q[0] < c2) { q[0] += h; q[1] += h; }
+    for (const b of blocks) if (!inCell.has(b)) {
+      if (upright(b.p.dir)) { if (top(b) >= c1 - 1 && top(b) < c2) b.shift += h; }
+      else { const y = xy(b.p.dir, b.u0, top(b))[1]; if (y >= c1 && y < c2) b.turn = (b.turn || 0) + h; }
+    }
+    for (const rs of H.values()) for (const r of rs) if (r.v > c1 && r.v < c2) r.v += h;
+    ops.push({ c1, c2, h });
+    return true;
+  }
+  return { A, blocks, ops, notes };
+}
+
+function writeBlock(doc, obj, b, A, inv) {
+  const { p, e } = b, laid = b.laid || keepParagraph(p, A);
+  let body = "";
+  for (const l of laid.lines) {
+    let u = l.u, i = 0;
+    while (i < l.glyphs.length) {
+      const f = l.glyphs[i], s = f.seg, key = styleKey(s);
+      let j = i, tj = "[", start = u;
+      const run = [];
+      for (; j < l.glyphs.length && l.glyphs[j].font.pointer === f.font.pointer && styleKey(l.glyphs[j].seg) === key; j++) {
+        const g = l.glyphs[j];
+        run.push(g);
+        tj += "<" + g.gid.toString(16).padStart(4, "0") + ">";
+        const x = g.du - g.adv;
+        if (Math.abs(x) > 0.0005) tj += num(-x * 1000);
+        u += g.du * s.sx * laid.k;
+      }
+      const name = addResource(doc, obj, "Font", fontRef(doc, f.font, run));
+      const [x, y] = xy(p.dir, start, l.v + b.shift), [dx, dy] = p.dir, sx = s.sx * laid.k, sy = s.sy * laid.k, sk = (s.skew || 0) * laid.k;
+      const m = cat([sx * dx, sx * dy, sy * dy + sk * dx, -sy * dx + sk * dy, x, y + (b.turn || 0)], inv);
+      const col = (e?.color || s.color).map((c) => num(c / 255)).join(" ");
+      body += `q BT ${col} rg ${s.stroke ? `${col} RG ${num(0.03)} w 2` : "0"} Tr 0 Tc 0 Tw 100 Tz 0 Ts /${name} 1 Tf ${cm(m)} Tm ${tj}] TJ ET Q\n`;
+      i = j;
+    }
+    // Underlines
+    u = l.u;
+    let from = null, thick = 0, drop = 0, paint = null;
+    const line = () => {
+      if (from == null) return;
+      const v = l.v + b.shift + drop, q = [[from, v], [u, v], [u, v + thick], [from, v + thick]].map(([a, c]) => { const [x, y] = xy(p.dir, a, c); return pt(inv, x, y + (b.turn || 0)).map(num).join(" "); });
+      body += `q ${paint} rg ${q[0]} m ${q[1]} l ${q[2]} l ${q[3]} l h f Q\n`;
+      from = null;
+    };
+    for (const g of l.glyphs) {
+      const col = (e?.color || g.seg.color).map((c) => num(c / 255)).join(" ");
+      if (from != null && (!g.u || col !== paint)) line();
+      if (g.u && from == null) { const sy = g.seg.sy * laid.k; from = u; paint = col; thick = sy * (styleOf(g.seg).bold ? 0.09 : 0.06); drop = sy * 0.1; }
+      u += g.du * g.seg.sx * laid.k;
+    }
+    line();
+  }
+  return body;
+}
+
+// Copies the page's own drawing into a reusable form, keeping either only its text or only its graphics.
+function layerOf(doc, obj, keepText) {
+  const copy = doc.newDictionary();
+  copy.put("Type", doc.newName("Page"));
+  for (const k of ["MediaBox", "CropBox", "Rotate", "Resources"]) { const v = obj.getInheritable(k); if (!v.isNull()) copy.put(k, v); }
+  copy.put("Contents", obj.get("Contents"));
+  const at = doc.countPages();
+  doc.insertPage(-1, doc.addObject(copy));
+  try {
+    const page = doc.loadPage(at), b = page.getBounds();
+    const a = page.createAnnotation("Redact");
+    a.setRect([b[0] - 500, b[1] - 500, b[2] + 500, b[3] + 500]);
+    if (keepText) page.applyRedactions(false, 1, 2, 1); else page.applyRedactions(false, 0, 0, 0);
+    page.destroy();
+    const o = doc.findPage(at), c = o.get("Contents");
+    let bytes = "";
+    const read = (s) => { const v = s.readStream().asUint8Array(); let t = ""; for (let i = 0; i < v.length; i += 8192) t += String.fromCharCode(...v.subarray(i, i + 8192)); return t; };
+    if (c.isArray()) c.forEach((s) => (bytes += read(s) + "\n")); else if (!c.isNull()) bytes = read(c);
+    const box = o.getInheritable("MediaBox");
+    return doc.addStream(Uint8Array.from(bytes, (x) => x.charCodeAt(0)), { Type: doc.newName("XObject"), Subtype: doc.newName("Form"), BBox: box, Resources: o.getInheritable("Resources") });
+  } finally { doc.deletePage(at); }
+}
+const makeForm = (doc, obj, parts, res) => doc.addStream(parts, { Type: doc.newName("XObject"), Subtype: doc.newName("Form"), BBox: obj.getInheritable("MediaBox"), Resources: res });
+
+function snapshot(doc, index) {
+  const page = doc.loadPage(index), pix = page.toPixmap(Matrix.scale(0.7, 0.7), ColorSpace.DeviceGray, false, false);
+  const d = pix.getPixels().slice(); pix.destroy(); page.destroy();
+  return d;
+}
+
+// Really replaces text: the old letters are removed from the page, then the new ones are written in place.
+// Returns links and fields that were moved, with their old places.
+function applyEdits(doc, index, edits, src) {
+  let L = layoutPage(src, index, edits);
+  const obj = doc.findPage(index);
+  // Work without the page's own annotations, so removing text never touches its links or comments.
+  const annots = obj.get("Annots"), moved = [];
+  obj.delete("Annots");
+  try {
+    // Take away the old underlines of text that is about to be written again.
+    const lines = L.blocks.filter((b) => b.e || Math.abs(b.shift) > 0.01).flatMap((b) => b.p.under.map((r) => { const q = [[r.a - 1.5, r.v - 1.3], [r.b + 1.5, r.v - 1.3], [r.a - 1.5, r.v + 1.3], [r.b + 1.5, r.v + 1.3]]; return q.flatMap((c) => xy(b.p.dir, ...c)); }));
+    if (lines.length) {
+      const page = doc.loadPage(index), a = page.createAnnotation("Redact");
+      a.setQuadPoints(lines);
+      page.applyRedactions(false, 0, 1, 1);
+      page.destroy();
+    }
+    let layers = null;
+    if (L.ops.length) {
+      // Separate text from graphics, and only trust the split if the page still looks identical.
+      const c0 = obj.get("Contents"), r0 = obj.getInheritable("Resources"), before = snapshot(doc, index);
+      const G = layerOf(doc, obj, false), T = layerOf(doc, obj, true);
+      const res = { XObject: { G, T } };
+      obj.put("Contents", doc.addStream("/G Do /T Do", {}));
+      obj.put("Resources", res);
+      const after = snapshot(doc, index);
+      let diff = 0;
+      for (let i = 0; i < before.length; i++) if (Math.abs(before[i] - after[i]) > 40) diff++;
+      obj.put("Contents", c0); obj.put("Resources", r0);
+      if (diff > before.length * 0.0002) L = layoutPage(src, index, edits, true); else layers = { G };
+    }
+    const { A, blocks, ops } = L;
+    const page = doc.loadPage(index);
+    const inv = A.inv, T = Matrix.invert(inv);
+    const quads = [], write = [];
+    for (const b of blocks) {
+      if (!b.e && !(Math.abs(b.shift) > 0.01) && !b.turn) continue;
+      write.push(b);
+      for (const c of b.p.chars) {
+        if (c.virtual) continue;
+        const r = Math.max(0.05, c.seg.size * 0.04);
+        quads.push([c.cx - r, c.cy - r, c.cx + r, c.cy - r, c.cx - r, c.cy + r, c.cx + r, c.cy + r]);
+      }
+    }
+    const a = page.createAnnotation("Redact");
+    a.setQuadPoints(quads);
+    page.applyRedactions(false, 0, 0, 0);
+    page.destroy();
+
+    if (layers) {
+      const text = layerOf(doc, obj, true);
+      const [x0, , x1] = [A.b[0] - 50, 0, A.b[2] + 50];
+      const clip = (y0, y1) => { const q = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map((c) => pt(inv, ...c).map(num).join(" ")); return `${q[0]} m ${q[1]} l ${q[2]} l ${q[3]} l h W n `; };
+      const move = (m) => `${cm(cat(cat(T, m), inv))} cm `;
+      let g = layers.G;
+      for (const { c1, c2, h } of ops) {
+        const k = (h + 1) / 0.3; // stretch a hair-thin slice to fill the gap, so table borders stay joined
+        g = makeForm(doc, obj, `q ${clip(c1 - 0.5, c1 + h + 0.5)}${move([1, 0, 0, k, 0, c1 - 0.5 - (c1 - 0.15) * k])}/G Do Q\nq ${clip(A.b[1] - 50, c1)}/G Do Q\nq ${clip(c1 + h, c2 + h)}${move([1, 0, 0, 1, 0, h])}/G Do Q\nq ${clip(c2 + h, A.b[3] + 50)}/G Do Q\n`, { XObject: { G: g } });
+      }
+      obj.put("Resources", doc.addObject({ XObject: { PdG: g, PdT: text } }));
+      obj.put("Contents", doc.addStream("/PdG Do\n/PdT Do\n", {}));
+      if (annots.isArray()) annots.forEach((an) => {
+        const r = an.get("Rect"); if (!r.isArray()) return;
+        const v = [0, 1, 2, 3].map((i) => r.get(i).asNumber());
+        const p = [pt(T, v[0], v[1]), pt(T, v[2], v[3])];
+        let y = Math.min(p[0][1], p[1][1]), by = 0;
+        for (const o of ops) if (y + by >= o.c1 - 1 && y + by < o.c2) by += o.h;
+        if (!by) return;
+        moved.push([an, v]);
+        const q = p.map((c) => pt(inv, c[0], c[1] + by));
+        an.put("Rect", [Math.min(q[0][0], q[1][0]), Math.min(q[0][1], q[1][1]), Math.max(q[0][0], q[1][0]), Math.max(q[0][1], q[1][1])]);
+      });
+    }
+    let body = "";
+    for (const b of write) body += writeBlock(doc, obj, b, A, inv);
+    appendContent(doc, obj, body);
+  } finally {
+    if (annots.isNull()) obj.delete("Annots"); else obj.put("Annots", annots);
+  }
+  return moved;
+}
+
+// Try the page with one more edit and report anything the person should know before it is drawn.
+export function checkEdit({ src, index, edits }) {
+  const s = sources.get(src);
+  const { notes, ops } = layoutPage(s, index, edits);
+  return { ...notes, ops: ops.length };
+}
+
+export function checkText({ text }) {
+  for (const line of text.split("\n")) chooseFont(line, null, null, { kind: "sans" });
+  return true;
+}
+
+/* ---------- placed items: signatures, dates, added text ---------- */
+
+// Fields and comments are always painted above the page. Where something was placed on top of one,
+// that field becomes part of the page, so a signature or mark never ends up hidden behind it.
+function settleUnder(doc, index, items) {
+  const obj = doc.findPage(index), annots = obj.get("Annots");
+  if (!annots.isArray() || !annots.length) return;
+  const page = doc.loadPage(index), b = page.getBounds(), T = page.getTransform();
+  const boxes = items.map((it) => {
+    const a = ((it.angle || 0) * Math.PI) / 180, c = Math.abs(Math.cos(a)), s = Math.abs(Math.sin(a));
+    const w = (it.w * c + it.h * s) / 2, h = (it.w * s + it.h * c) / 2, x = it.x + it.w / 2 + b[0], y = it.y + it.h / 2 + b[1];
+    return [x - w, y - h, x + w, y + h];
+  });
+  page.destroy();
+  let body = "";
+  for (let i = annots.length - 1; i >= 0; i--) {
+    const an = annots.get(i), kind = an.get("Subtype"), flags = an.get("F");
+    if (!kind.isName() || /^(Link|Popup)$/.test(kind.asName()) || (flags.isNumber() && flags.asNumber() & 2)) continue;
+    let ap = an.get("AP", "N");
+    if (ap.isDictionary() && !ap.isStream()) { const st = an.get("AS"); ap = st.isName() ? ap.get(st.asName()) : ap; }
+    if (!ap.isStream()) continue;
+    const R = an.get("Rect"), B = ap.get("BBox"), M = ap.get("Matrix");
+    if (!R.isArray() || !B.isArray()) continue;
+    const nums = (a, n) => Array.from({ length: n }, (_x, k) => a.get(k).asNumber());
+    const span = (r, m) => { const q = [[r[0], r[1]], [r[2], r[1]], [r[2], r[3]], [r[0], r[3]]].map(([x, y]) => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]), xs = q.map((c) => c[0]), ys = q.map((c) => c[1]); return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]; };
+    const rect = span(nums(R, 4), [1, 0, 0, 1, 0, 0]), at = span(rect, T);
+    if (!boxes.some((q) => q[0] < at[2] && q[2] > at[0] && q[1] < at[3] && q[3] > at[1])) continue;
+    const from = span(nums(B, 4), M.isArray() ? nums(M, 6) : [1, 0, 0, 1, 0, 0]);
+    const kx = (rect[2] - rect[0]) / (from[2] - from[0] || 1), ky = (rect[3] - rect[1]) / (from[3] - from[1] || 1);
+    if (!ap.get("Subtype").isName()) ap.put("Subtype", doc.newName("Form"));
+    body = `q ${cm([kx, 0, 0, ky, rect[0] - from[0] * kx, rect[1] - from[1] * ky])} cm /${addResource(doc, obj, "XObject", ap)} Do Q\n` + body;
+    annots.delete(i);
+    const id = an.isIndirect() ? an.asIndirect() : -1, up = an.get("Parent"), list = up.isDictionary() ? up.get("Kids") : doc.getTrailer().get("Root", "AcroForm", "Fields");
+    if (list.isArray()) for (let k = list.length - 1; k >= 0; k--) { const o = list.get(k); if (id > 0 && o.isIndirect() && o.asIndirect() === id) list.delete(k); }
+  }
+  if (body) appendContent(doc, obj, body);
+}
+
+function stampItems(doc, index, items) {
+  const obj = doc.findPage(index);
+  const page = doc.loadPage(index);
+  const b = page.getBounds();
+  const inv = Matrix.invert(page.getTransform());
+  const images = stampItems.images;
+  let body = "";
+  for (const it of items) {
+    // Item box -> page as displayed, turned about its centre.
+    const cx = it.x + it.w / 2 + b[0], cy = it.y + it.h / 2 + b[1];
+    const place = cat(cat(Matrix.translate(-it.w / 2, -it.h / 2), Matrix.rotate(it.angle || 0)), Matrix.translate(cx, cy));
+    if (it.type === "image") {
+      let ref = images.get(it.image);
+      if (!ref) images.set(it.image, (ref = doc.addImage(new mupdf.Image(it.image))));
+      const name = addResource(doc, obj, "XObject", ref);
+      body += `q ${cm(cat(cat([it.w, 0, 0, -it.h, 0, it.h], place), inv))} cm /${name} Do Q\n`;
+    } else if (it.type === "shape") {
+      for (const o of shapeOps(it)) {
+        if (o.text) {
+          const pick = chooseFont(o.text, null, null, { kind: "sans", bold: o.bold });
+          const wide = pick.glyphs.reduce((t, g) => t + g.adv, 0) * o.size, x = o.x - wide / 2;
+          if (o.back) body += `q 1 1 1 rg ${cm(cat(place, inv))} cm ${num(x - 2)} ${num(o.y - o.size * 0.62)} ${num(wide + 4)} ${num(o.size * 1.24)} re f Q\n`;
+          const name = addResource(doc, obj, "Font", fontRef(doc, pick.font, pick.glyphs));
+          body += showRun(name, pick.glyphs, cat(cat([o.size, 0, 0, -o.size, x, o.y + o.size * 0.36], place), inv), o.color).ops;
+          continue;
+        }
+        const c = (o.fill || o.stroke).map((v) => num(v / 255)).join(" ");
+        const path = o.d.map(([k, ...v]) => (k === "Z" ? "h" : v.map(num).join(" ") + " " + k.toLowerCase())).join(" ");
+        let gs = "";
+        if (o.alpha) gs = `/${addResource(doc, obj, "ExtGState", doc.addObject({ Type: doc.newName("ExtGState"), ca: o.alpha, BM: doc.newName(o.mult ? "Multiply" : "Normal") }))} gs `;
+        body += `q ${gs}${cm(cat(place, inv))} cm 1 J 1 j ${o.fill ? `${c} rg ${path} f` : `${c} RG ${num(o.lw)} w ${path} S`} Q\n`;
+      }
+    } else {
+      it.text.split("\n").forEach((line, i) => {
+        if (!line.trim()) return;
+        const pick = chooseFont(line, null, null, { kind: "sans", bold: it.bold, italic: it.italic });
+        const wide = pick.glyphs.reduce((t, g) => t + g.adv, 0) * it.size;
+        const x = it.align === "center" ? (it.w - wide) / 2 : it.align === "right" ? it.w - wide : 0, y = it.size * (0.93 + i * 1.2);
+        const name = addResource(doc, obj, "Font", fontRef(doc, pick.font, pick.glyphs));
+        const m = cat(cat([it.size, 0, 0, -it.size, x, y], place), inv);
+        body += showRun(name, pick.glyphs, m, it.color).ops;
+        if (it.underline) body += `q ${it.color.map((c) => num(c / 255)).join(" ")} rg ${cm(cat(place, inv))} cm ${num(x)} ${num(y + it.size * 0.1)} ${num(wide)} ${num(it.size * (it.bold ? 0.09 : 0.06))} re f Q\n`;
+      });
+    }
+  }
+  page.destroy();
+  appendContent(doc, obj, body);
+}
+
+/* ---------- saving ---------- */
+
+export const LEVELS = {
+  light: null,
+  medium: { dpi: 200, q: 80 },
+  strong: { dpi: 144, q: 62 },
+  max: { dpi: 96, q: 42 },
+};
+
+export function build({ pages, forms = {}, compress, targetBytes }, progress = () => {}) {
+  if (!pages.length) throw new Error("There are no pages to save.");
+  stampItems.images = new Map();
+  const baseSrc = sources.get(pages[0].src);
+  const out = openCopy(baseSrc);
+  if (hasEdits(forms[baseSrc.id])) fillForm(out, baseSrc, forms[baseSrc.id]);
+  const editsFor = (id) => pages.filter((p) => p.src === id && hasEdits(p.edits));
+  for (const p of editsFor(baseSrc.id)) applyEdits(out, p.index, p.edits, baseSrc);
+  const mine = pages.filter((p) => p.src === baseSrc.id).map((p) => p.index);
+  if (mine.length !== out.countPages() || mine.some((v, i) => v !== i)) out.rearrangePages(mine);
+
+  const others = new Map();
+  pages.forEach((p, i) => {
+    if (p.src === baseSrc.id) return;
+    let o = others.get(p.src);
+    if (!o) {
+      const src = sources.get(p.src);
+      const doc = openCopy(src);
+      if (hasEdits(forms[p.src])) fillForm(doc, src, forms[p.src]);
+      for (const q of editsFor(p.src)) applyEdits(doc, q.index, q.edits, src);
+      doc.bake(true, true); // keep filled fields and comments visible once merged
+      others.set(p.src, (o = { doc, map: out.newGraftMap() }));
+    }
+    o.map.graftPage(i, o.doc, p.index);
+  });
+
+  pages.forEach((p, i) => {
+    progress(`Writing page ${i + 1} of ${pages.length}`);
+    const obj = out.findPage(i);
+    if (norm(p.rot || 0)) {
+      const r = obj.getInheritable("Rotate");
+      obj.put("Rotate", norm((r.isNumber() ? r.asNumber() : 0) + p.rot));
+    }
+    if (p.items && p.items.length) { settleUnder(out, i, p.items); stampItems(out, i, p.items); }
+  });
+
+  const save = (doc, small) => doc.saveToBuffer(small
+    ? "garbage=deduplicate,compress,compress-fonts,compress-images,objstms,encrypt=none"
+    : "garbage=compact,compress,encrypt=none").asUint8Array().slice();
+  let bytes = save(out, !!compress);
+  let level = compress ? "light" : null, images = 0;
+  if (compress) {
+    const steps = compress === "target" ? ["medium", "strong", "max"] : LEVELS[compress] ? [compress] : [];
+    const plain = bytes;
+    for (const lv of steps) {
+      if (compress === "target" && bytes.length <= targetBytes) break;
+      progress("Shrinking pictures");
+      const doc = new mupdf.PDFDocument(plain);
+      images = shrinkImages(doc, LEVELS[lv], progress);
+      const b = save(doc, true);
+      if (b.length < bytes.length) bytes = b;
+      level = lv;
+    }
+  }
+  // Read the result back, so "Saved" is only ever said about a file that opens.
+  progress("Checking the file");
+  const check = new mupdf.PDFDocument(bytes);
+  if (check.countPages() !== pages.length) throw new Error("The finished file did not pass its check, so it was not saved.");
+  check.loadPage(0).getBounds();
+  return { bytes, level, images };
+}
+
+/* ---------- compressing pictures ---------- */
+
+function shrinkImages(doc, { dpi, q }, progress) {
+  // Largest size each picture is shown at, in inches.
+  const shown = new Map();
+  const n = doc.countPages();
+  for (let i = 0; i < n; i++) {
+    const page = doc.loadPage(i);
+    const see = (img, m) => {
+      const k = img.getWidth() + "x" + img.getHeight();
+      const s = [Math.hypot(m[0], m[1]) / 72, Math.hypot(m[2], m[3]) / 72];
+      const o = shown.get(k);
+      shown.set(k, o ? [Math.max(o[0], s[0]), Math.max(o[1], s[1])] : s);
+    };
+    const dev = new mupdf.Device({ fillImage: (img, m) => see(img, m) });
+    page.run(dev, Matrix.identity);
+    dev.close(); dev.destroy(); page.destroy();
+  }
+  let changed = 0;
+  const count = doc.countObjects();
+  for (let i = 1; i < count; i++) {
+    const o = doc.newIndirect(i);
+    try {
+      if (!o.isStream() || !o.get("Subtype").isName() || o.get("Subtype").asName() !== "Image") continue;
+      if (o.get("ImageMask").valueOf() === true || o.get("Mask").isArray() || o.get("Decode").isArray()) continue;
+      const bpc = o.get("BitsPerComponent");
+      if (bpc.isNumber() && bpc.asNumber() < 8) continue; // black-and-white scans are already compact
+      const w = o.get("Width").asNumber(), h = o.get("Height").asNumber();
+      const size = shown.get(w + "x" + h);
+      if (!size || w * h < 10000) continue;
+      const rawLen = o.readRawStream().getLength();
+      if (rawLen < 8000) continue;
+      const k = Math.min(1, Math.max((size[0] * dpi) / w, (size[1] * dpi) / h));
+      progress(`Shrinking picture ${changed + 1}`);
+      let pix = doc.loadImage(o).toPixmap();
+      const cs = pix.getColorSpace();
+      const gray = cs && cs.isGray();
+      if (!gray && !(cs && cs.isRGB() && !cs.isIndexed())) pix = pix.convertToColorSpace(ColorSpace.DeviceRGB, false);
+      if (pix.getAlpha()) continue;
+      const small = k < 0.9 ? downscale(pix, Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k)), gray ? 1 : 3) : pix;
+      const jpg = small.asJPEG(q, false);
+      const nw = small.getWidth(), nh = small.getHeight();
+      if (jpg.length < rawLen * 0.92) {
+        o.writeRawStream(jpg);
+        o.put("Filter", doc.newName("DCTDecode"));
+        o.delete("DecodeParms");
+        o.put("Width", nw); o.put("Height", nh);
+        o.put("BitsPerComponent", 8);
+        o.put("ColorSpace", doc.newName(gray ? "DeviceGray" : "DeviceRGB"));
+        changed++;
+      }
+      if (small !== pix) small.destroy();
+      pix.destroy();
+    } catch (e) { /* leave any picture we can't read exactly as it was */ }
+  }
+  return changed;
+}
+
+function downscale(pix, W, H, n) {
+  const w = pix.getWidth(), h = pix.getHeight(), st = pix.getStride(), src = pix.getPixels().slice();
+  const out = new mupdf.Pixmap(n === 1 ? ColorSpace.DeviceGray : ColorSpace.DeviceRGB, [0, 0, W, H], false);
+  const ost = out.getStride(), dst = new Uint8Array(ost * H);
+  for (let y = 0; y < H; y++) {
+    const y0 = Math.floor((y * h) / H), y1 = Math.max(y0 + 1, Math.floor(((y + 1) * h) / H));
+    for (let x = 0; x < W; x++) {
+      const x0 = Math.floor((x * w) / W), x1 = Math.max(x0 + 1, Math.floor(((x + 1) * w) / W));
+      const c = (x1 - x0) * (y1 - y0);
+      for (let k = 0; k < n; k++) {
+        let t = 0;
+        for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) t += src[yy * st + xx * n + k];
+        dst[y * ost + x * n + k] = t / c;
+      }
+    }
+  }
+  out.getPixels().set(dst);
+  return out;
+}

@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="Edit, sign, fill, mark up, measure, combine and compress PDFs in your browser. Files stay on your computer.">
+<title>PDF Desk</title>
+<link rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMwYjYzNTAiLz48cGF0aCBkPSJNMTkgMTBoMTdsMTEgMTF2MjVIMTl6IiBmaWxsPSIjZmZmIi8+PHBhdGggZD0iTTM2IDEwdjExaDExeiIgZmlsbD0iI2E5ZDNjNiIvPjxwYXRoIGQ9Ik0yNSAyOGgxNk0yNSAzNWgxMSIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMGI2MzUwIiBzdHJva2Utd2lkdGg9IjMuNTAwIiBzdHJva2UtbGluZWNhcD0icm91bmQiLz48cmVjdCB4PSI5IiB5PSI0NiIgd2lkdGg9IjQ2IiBoZWlnaHQ9IjYiIHJ4PSIzIiBmaWxsPSIjZThhMzE3Ii8+PC9zdmc+">
+<style>/*CSS*/</style>
+</head>
+<body>
+<header class="top">
+  <div class="brand"><svg class="logo" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#0b6350"/><path d="M19 10h17l11 11v25H19z" fill="#fff"/><path d="M36 10v11h11z" fill="#a9d3c6"/><path d="M25 28h16M25 35h11" fill="none" stroke="#0b6350" stroke-width="3.500" stroke-linecap="round"/><rect x="9" y="46" width="46" height="6" rx="3" fill="#e8a317"/></svg><span>PDF Desk</span></div>
+  <div class="file"><b id="fname">No file open</b><span id="fmeta"></span></div>
+  <div class="group" id="histBtns">
+    <button class="ib" id="undo" title="Undo (Ctrl+Z)" aria-label="Undo"><svg><use href="#i-undo"/></svg></button>
+    <button class="ib" id="redo" title="Redo (Ctrl+Y)" aria-label="Redo"><svg><use href="#i-redo"/></svg></button>
+  </div>
+  <div class="group" id="zoomBtns">
+    <button class="ib" id="zout" title="Zoom out" aria-label="Zoom out"><svg><use href="#i-minus"/></svg></button>
+    <button class="zoomv" id="zval" title="Fit to width">100%</button>
+    <button class="ib" id="zin" title="Zoom in" aria-label="Zoom in"><svg><use href="#i-plus"/></svg></button>
+  </div>
+  <button class="ib" id="findBtn" title="Find (Ctrl+F)" aria-label="Find"><svg><use href="#i-find"/></svg></button>
+  <button class="ib" id="printBtn" title="Print (Ctrl+P)" aria-label="Print"><svg><use href="#i-print"/></svg></button>
+  <button class="btn" id="openBtn">Open</button>
+  <button class="btn primary" id="saveBtn">Save a copy</button>
+</header>
+<div class="body">
+  <nav class="rail" id="rail" aria-label="Tools"></nav>
+  <aside class="thumbs" id="thumbs" aria-label="Page list"></aside>
+  <main id="main">
+    <div class="tip" id="tip" hidden></div>
+    <div class="find" id="find" role="search" hidden></div>
+    <section class="start" id="start">
+      <div class="drop">
+        <svg class="logo" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#0b6350"/><path d="M19 10h17l11 11v25H19z" fill="#fff"/><path d="M36 10v11h11z" fill="#a9d3c6"/><path d="M25 28h16M25 35h11" fill="none" stroke="#0b6350" stroke-width="3.500" stroke-linecap="round"/><rect x="9" y="46" width="46" height="6" rx="3" fill="#e8a317"/></svg>
+        <h1>Open a PDF to start</h1>
+        <p>Drop files here, or choose them. Pick several to join them into one.</p>
+        <button class="btn primary big" id="startOpen">Choose files</button>
+        <p class="fine">Everything happens on this computer. Your files are not uploaded, and the original is never changed.</p>
+        <p class="fine"><span id="ver"></span> · Free and open source · <a href="https://github.com/SagarKushwa/pdf-desk" target="_blank" rel="noopener">Source code</a></p>
+      </div>
+    </section>
+    <section class="viewer" id="viewer" tabindex="0" hidden><div class="stack" id="stack"></div></section>
+    <section class="organize" id="organize" hidden>
+      <div class="obar" id="obar"></div>
+      <div class="grid" id="grid"></div>
+    </section>
+  </main>
+  <aside class="side" id="side" hidden></aside>
+</div>
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+<div class="busy" id="busy" hidden><div><i></i><span id="busyText"></span></div></div>
+<div class="dropover" id="dropover" hidden>Drop to add these files</div>
+<dialog id="dlg"></dialog>
+<input type="file" id="pick" accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg" multiple hidden>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 7 4 12l5 5M4 12h10a6 6 0 0 1 6 6"/></symbol>
+<symbol id="i-redo" viewBox="0 0 24 24"><path d="m15 7 5 5-5 5M20 12H10a6 6 0 0 0-6 6"/></symbol>
+<symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+<symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+<symbol id="i-select" viewBox="0 0 24 24"><path d="m6 4 12 8-5.5 1.2L10 19z"/></symbol>
+<symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 7V5h11v2M9.5 5v13M7.5 18h4M20 9v11M18.5 9h3M18.5 20h3"/></symbol>
+<symbol id="i-text" viewBox="0 0 24 24"><path d="M5 7V5h14v2M12 5v14M9.5 19h5"/></symbol>
+<symbol id="i-date" viewBox="0 0 24 24"><path d="M4 6h16v14H4zM4 10h16M8 3v5M16 3v5M9 15l2 2 4-4"/></symbol>
+<symbol id="i-sign" viewBox="0 0 24 24"><path d="M3 20h18M4 15c3-1 7-11 9-10s-5 10-3 10 3-4 4.5-4 0 3 1.5 3 2-1 4-1"/></symbol>
+<symbol id="i-pages" viewBox="0 0 24 24"><path d="M4 4h6v7H4zM14 4h6v7h-6zM4 14h6v6H4zM14 14h6v6h-6z"/></symbol>
+<symbol id="i-add" viewBox="0 0 24 24"><path d="M14 3H6v18h12V7zM14 3v4h4M12 11v6M9 14h6"/></symbol>
+<symbol id="i-split" viewBox="0 0 24 24"><path d="M4 4h16v5H4zM4 15h16v5H4zM3 12h3M9 12h2M14 12h2M19 12h2"/></symbol>
+<symbol id="i-compress" viewBox="0 0 24 24"><path d="M12 3v6M9 6.5 12 9l3-2.5M12 21v-6M9 17.5l3-2.5 3 2.5M4 12h16"/></symbol>
+<symbol id="i-left" viewBox="0 0 24 24"><path d="M5 5v5h5M5.5 10a7.5 7.5 0 1 1-.8 5"/></symbol>
+<symbol id="i-right" viewBox="0 0 24 24"><path d="M19 5v5h-5M18.500 10a7.500 7.500 0 1 0 .8 5"/></symbol>
+<symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/></symbol>
+<symbol id="i-find" viewBox="0 0 24 24"><path d="M10.500 4a6.500 6.500 0 1 0 0 13 6.500 6.500 0 0 0 0-13M15.500 15.500 20 20"/></symbol>
+<symbol id="i-print" viewBox="0 0 24 24"><path d="M7 9V4h10v5M7 17H4V9h16v8h-3M7 14h10v6H7z"/></symbol>
+<symbol id="i-up" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></symbol><symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+<symbol id="i-al-left" viewBox="0 0 24 24"><path d="M4 6h16M4 10h10M4 14h16M4 18h10"/></symbol><symbol id="i-al-center" viewBox="0 0 24 24"><path d="M4 6h16M7 10h10M4 14h16M7 18h10"/></symbol><symbol id="i-al-right" viewBox="0 0 24 24"><path d="M4 6h16M10 10h10M4 14h16M10 18h10"/></symbol><symbol id="i-al-justify" viewBox="0 0 24 24"><path d="M4 6h16M4 10h16M4 14h16M4 18h16"/></symbol>
+<symbol id="i-mark" viewBox="0 0 24 24"><path d="M4 20h16M7 16l-1-4 9-9 4 4-9 9zM6 12l4 4"/></symbol>
+<symbol id="i-measure" viewBox="0 0 24 24"><path d="M3 8h18v8H3zM7 8v3M11 8v4M15 8v3M19 8v3"/></symbol>
+<symbol id="i-m-highlight" viewBox="0 0 24 24"><path d="M4 19h16" stroke-width="4"/><path d="m8 14 1-4 6-6 3 3-6 6z"/></symbol>
+<symbol id="i-m-box" viewBox="0 0 24 24"><path d="M4 6h16v12H4z"/></symbol>
+<symbol id="i-m-cloud" viewBox="0 0 24 24"><path d="M7 18a4 4 0 0 1-1-7.800A5 5 0 0 1 15.500 8 4 4 0 0 1 20 12a3.500 3.500 0 0 1-2 6z"/></symbol>
+<symbol id="i-m-ellipse" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></symbol>
+<symbol id="i-m-arrow" viewBox="0 0 24 24"><path d="M5 19 19 5M10 5h9v9"/></symbol>
+<symbol id="i-m-line" viewBox="0 0 24 24"><path d="M5 19 19 5"/></symbol>
+<symbol id="i-m-pen" viewBox="0 0 24 24"><path d="M3 16c3-8 6-10 7-8s-3 8 0 8 4-6 6-6 0 5 5 4"/></symbol>
+<symbol id="i-m-white" viewBox="0 0 24 24"><path d="M4 7h16v10H4zM4 13l6-6M8 17 18 7M14 17l6-6"/></symbol>
+<symbol id="i-m-dist" viewBox="0 0 24 24"><path d="M4 7v10M20 7v10M4 12h16M7 9l-3 3 3 3M17 9l3 3-3 3"/></symbol>
+<symbol id="i-m-run" viewBox="0 0 24 24"><path d="M4 18 9 7l5 8 6-9"/></symbol>
+<symbol id="i-m-area" viewBox="0 0 24 24"><path d="M4 8 14 4l6 7-4 9H6z"/></symbol>
+<symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+</defs></svg>
+<script type="module">/*JS*/</script>
+<script type="text/plain" id="wjs">/*WORKER*/</script>
+<script type="text/plain" id="wasm">/*WASM*/</script>
+</body>
+</html>

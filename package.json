@@ -1,0 +1,20 @@
+{
+  "name": "pdf-desk",
+  "version": "1.2.0",
+  "description": "A PDF editor in one HTML file",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "license": "AGPL-3.0-or-later",
+  "dependencies": {
+    "@fontsource/caveat": "^6.0.1",
+    "@fontsource/dancing-script": "^6.0.1",
+    "@fontsource/great-vibes": "^6.0.2",
+    "@fontsource/homemade-apple": "^6.0.0",
+    "esbuild": "^0.28.2",
+    "fflate": "^0.8.4",
+    "mupdf": "^1.28.6"
+  },
+  "type": "module",
+  "private": true
+}

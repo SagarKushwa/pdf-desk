@@ -1,0 +1,43 @@
+# PDF Desk
+
+A free PDF editor that runs in your browser. Your files stay on your computer: nothing is uploaded.
+
+## What it does
+
+- Edit existing text, with wrapping, bold, italic, underline, alignment, size and colour
+- Add text, dates and signatures
+- Fill in forms
+- Mark up: highlight, box, cloud, arrow, pen, stamps
+- Measure distances, paths and areas on scaled drawings
+- Reorder, turn, delete, combine and split pages
+- Compress, or fit under a size you choose
+- Find and print
+
+It saves a new copy. Your original is never changed.
+
+## Use it
+
+Open `index.html` in a current version of Chrome or Edge. It is one file, so you can also download it and use it offline.
+
+## Good to know
+
+- "Cover up" hides content but does not remove it from the file. Don't use it for private details.
+- Edited text does not flow on to the next page.
+- Text can only be written in languages that use Latin letters.
+- Unsaved work is kept in this browser for up to 14 days, so it can be brought back after a crash. Saving or discarding it removes it. Take care on shared computers.
+- PDF Desk comes with no warranty. Check important documents before you send them.
+
+## Build it
+
+Needs Node.js 22 or later.
+
+```
+npm ci
+npm run build
+```
+
+This writes `index.html` and `dist/PDF Desk.html`. The code is in `src`.
+
+## Licence
+
+GNU Affero General Public License, version 3 or later. See [LICENSE](LICENSE). Other people's work used here is listed in [THIRD-PARTY.md](THIRD-PARTY.md).
