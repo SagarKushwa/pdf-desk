@@ -1,7 +1,7 @@
 import { zipSync } from "fflate";
 import { shapeOps, lengthText } from "./shapes.js";
 
-const VERSION = "1.2";
+const VERSION = "1.3";
 
 /* ================= engine link ================= */
 const $ = (s, r = document) => r.querySelector(s);
@@ -206,7 +206,7 @@ async function openNew() {
 }
 function reset() {
   for (const id of sources.keys()) call("close", { id });
-  sources.clear(); images.clear(); thumbCache.clear(); textCache.clear();
+  sources.clear(); images.clear(); thumbCache.clear(); textCache.clear(); wordCache.clear();
   state = savedState = { pages: [], forms: {} }; past = []; future = []; picked.clear(); closeFind(); setMode("select"); setView("start"); forget();
 }
 
@@ -399,7 +399,13 @@ $("#zin").onclick = () => { fit = false; setZoom(zoom * 1.25); };
 $("#zout").onclick = () => { fit = false; setZoom(zoom / 1.25); };
 $("#zval").onclick = () => { fit = true; const c = current; closePop(); goTo(c); };
 viewer.addEventListener("wheel", (e) => { if (!e.ctrlKey) return; e.preventDefault(); fit = false; setZoom(zoom * Math.exp(-e.deltaY / 300), e.clientX, e.clientY); }, { passive: false });
-new ResizeObserver(() => { if (view === "viewer" && state.pages.length) { const c = current; if (fit && !pop) goTo(c); else layout(); } }).observe(viewer);
+let lastWidth = 0;
+new ResizeObserver(() => {
+  if (view !== "viewer" || !state.pages.length) return;
+  const wide = viewer.clientWidth !== lastWidth; lastWidth = viewer.clientWidth;
+  // Only a new width needs a new fit; a panel opening below must not move the page.
+  if (fit && !pop && wide) goTo(current); else layout();
+}).observe(viewer);
 
 /* ---------- thumbnails ---------- */
 const thumbCache = new Map(); // key -> canvas image
@@ -452,6 +458,19 @@ function textOf(p, pri) {
   return textCache.get(k);
 }
 
+// Only the words, without working out paragraphs. Much faster, which matters when searching long files.
+const wordCache = new Map();
+function linesOf(p) {
+  const k = pageKey(p);
+  if (textCache.has(k)) return textCache.get(k);
+  if (!wordCache.has(k)) {
+    const job = call("text", { src: p.src, index: p.index, rot: p.rot, edits: p.edits, forms: state.forms[p.src], quick: true }, { pri: 1 });
+    job.catch(() => wordCache.delete(k));
+    wordCache.set(k, job); if (wordCache.size > 1500) wordCache.delete(wordCache.keys().next().value);
+  }
+  return wordCache.get(k);
+}
+
 /* ---------- find ---------- */
 let find = { q: "", hits: [], at: 0 };
 function hitBox(h) {
@@ -471,17 +490,21 @@ let findRun = 0;
 async function runFind(q) {
   const me = ++findRun, note = $("#find span"), low = q.toLowerCase(), hits = [];
   if (!q.trim()) { find = { q: "", hits: [], at: 0 }; note.textContent = ""; return drawLayers(); }
-  let anyText = false;
+  let anyText = false, early = false;
+  find = { q, hits: [], at: 0 };
   for (const [n, p] of state.pages.entries()) {
     if (state.pages.length > 8) note.textContent = `Page ${n + 1}...`;
-    const segs = (await textOf(p, 1).catch(() => ({ lines: [] }))).lines;
+    const segs = (await linesOf(p).catch(() => ({ lines: [] }))).lines;
     if (me !== findRun) return;
     for (const g of segs) {
       anyText = true;
       const t = g.text.toLowerCase();
       for (let i = t.indexOf(low); i >= 0; i = t.indexOf(low, i + low.length)) hits.push({ page: p.id, g, i });
     }
+    // Show the first match right away and keep counting.
+    if (!early && n >= current && hits.length && hits.at(-1).page === p.id) { early = true; find = { q, hits, at: hits.findIndex((h) => h.page === p.id) }; showHit(); if (state.pages.length > 8) note.textContent = "Counting..."; }
   }
+  if (early) { $("#find span").textContent = `${find.at + 1} of ${hits.length}`; return drawLayers(); }
   const first = hits.findIndex((h) => state.pages.findIndex((p) => p.id === h.page) >= current);
   find = { q, hits, at: Math.max(0, first) };
   if (!hits.length) { note.textContent = anyText ? "Not found" : "No text here"; note.title = anyText ? "" : "This PDF looks like a scan, so it has no text to search."; return drawLayers(); }
@@ -1148,7 +1171,7 @@ const [x0, y0, x1, y1] = f.rect, turns = (((p.rot % 360) + 360) % 360) / 90;
 /* ================= markup and measuring ================= */
 const PENS = [["Red", [208, 32, 32]], ["Blue", [24, 84, 184]], ["Green", [18, 122, 70]], ["Orange", [222, 110, 0]], ["Black", [20, 20, 20]]];
 const MARKER = [["Yellow", [255, 224, 40]], ["Green", [130, 230, 110]], ["Pink", [255, 150, 190]], ["Blue", [130, 205, 255]], ["Orange", [255, 180, 80]]];
-const MARKS = [["highlight", "Highlight", "Drag over the words to highlight them."], ["box", "Box", "Drag to draw a box. Hold Shift for a square."], ["cloud", "Cloud", "Drag around the area to cloud."], ["ellipse", "Circle", "Drag to draw. Hold Shift for a perfect circle."], ["arrow", "Arrow", "Drag from the tail to the point of the arrow."], ["line", "Line", "Drag to draw a line. Hold Shift to keep it straight."], ["pen", "Pen", "Draw freely on the page."], ["white", "Cover up", "Drag to cover something with white. The covered content stays inside the file, so don't rely on this for private details."]];
+const MARKS = [["highlight", "Highlight", "Drag over the words to highlight them."], ["box", "Box", "Drag to draw a box. Hold Shift for a square."], ["cloud", "Cloud", "Drag around the area to cloud."], ["ellipse", "Circle", "Drag to draw. Hold Shift for a perfect circle."], ["arrow", "Arrow", "Drag from the tail to the point of the arrow."], ["line", "Line", "Drag to draw a line. Hold Shift to keep it straight."], ["pen", "Pen", "Draw freely on the page."], ["white", "Erase", "Drag over something to erase it. In the copy you save, the words and pictures under it are removed for good."]];
 const STAMPS = [["APPROVED", 2], ["REVIEWED", 1], ["REVISED", 3], ["REJECTED", 0], ["DRAFT", 4], ["AS BUILT", 1], ["NOT FOR CONSTRUCTION", 0]];
 const GAUGES = [["dist", "Distance", "Drag, or click the start and the end. Hold Shift to keep it straight."], ["run", "Path length", "Click each corner. Double-click or press Enter to finish."], ["area", "Area", "Click each corner. Double-click or press Enter to finish."]];
 const ink = Object.assign({ color: PENS[0][1], marker: MARKER[0][1], lw: 2 }, load("pd-ink", {}));

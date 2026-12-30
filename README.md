@@ -7,7 +7,7 @@ A free PDF editor that runs in your browser. Your files stay on your computer: n
 - Edit existing text, with wrapping, bold, italic, underline, alignment, size and colour
 - Add text, dates and signatures
 - Fill in forms
-- Mark up: highlight, box, cloud, arrow, pen, stamps
+- Mark up: highlight, box, cloud, arrow, pen, stamps, erase
 - Measure distances, paths and areas on scaled drawings
 - Reorder, turn, delete, combine and split pages
 - Compress, or fit under a size you choose
@@ -21,7 +21,7 @@ Open `index.html` in a current version of Chrome or Edge. It is one file, so you
 
 ## Good to know
 
-- "Cover up" hides content but does not remove it from the file. Don't use it for private details.
+- "Erase" removes the words and pictures under the box from the copy you save. Lines and shapes that reach outside the box are only covered with white.
 - Edited text does not flow on to the next page.
 - Text can only be written in languages that use Latin letters.
 - Unsaved work is kept in this browser for up to 14 days, so it can be brought back after a crash. Saving or discarding it removes it. Take care on shared computers.

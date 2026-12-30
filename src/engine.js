@@ -298,7 +298,7 @@ function runsOf(p) {
 const angleOf = (m, d) => (Math.atan2(m[1] * d[0] + m[3] * d[1], m[0] * d[0] + m[2] * d[1]) * 180) / Math.PI;
 
 // Lines as they are on the page now (to select, copy and find), and paragraphs (to edit).
-export function text({ src, index, rot = 0, edits, forms }) {
+export function text({ src, index, rot = 0, edits, forms, quick }) {
   const s = sources.get(src);
   const page = currentDoc(s, index, edits, forms).loadPage(index);
   const b = page.getBounds();
@@ -308,6 +308,7 @@ export function text({ src, index, rot = 0, edits, forms }) {
     return { text: g.text, x: o[0], y: o[1], angle: angleOf(m, g.dir), width: g.width, size: g.sy, family: f.kind };
   });
   page.destroy();
+  if (quick) return { lines };
   const { blocks } = layoutPage(s, index, edits || {});
   const paras = blocks.map((k) => {
     const p = k.p, z = p.size * (k.laid?.k || 1), top = k.top0 + k.shift - z * 0.12;
@@ -1085,6 +1086,7 @@ export function checkText({ text }) {
 // Fields and comments are always painted above the page. Where something was placed on top of one,
 // that field becomes part of the page, so a signature or mark never ends up hidden behind it.
 function settleUnder(doc, index, items) {
+  const gone = new Set();
   const obj = doc.findPage(index), annots = obj.get("Annots");
   if (!annots.isArray() || !annots.length) return;
   const page = doc.loadPage(index), b = page.getBounds(), T = page.getTransform();
@@ -1112,10 +1114,39 @@ function settleUnder(doc, index, items) {
     if (!ap.get("Subtype").isName()) ap.put("Subtype", doc.newName("Form"));
     body = `q ${cm([kx, 0, 0, ky, rect[0] - from[0] * kx, rect[1] - from[1] * ky])} cm /${addResource(doc, obj, "XObject", ap)} Do Q\n` + body;
     annots.delete(i);
-    const id = an.isIndirect() ? an.asIndirect() : -1, up = an.get("Parent"), list = up.isDictionary() ? up.get("Kids") : doc.getTrailer().get("Root", "AcroForm", "Fields");
+    const id = an.isIndirect() ? an.asIndirect() : -1; gone.add(id);
+    const up = an.get("Parent"), list = up.isDictionary() ? up.get("Kids") : doc.getTrailer().get("Root", "AcroForm", "Fields");
     if (list.isArray()) for (let k = list.length - 1; k >= 0; k--) { const o = list.get(k); if (id > 0 && o.isIndirect() && o.asIndirect() === id) list.delete(k); }
   }
+  // The pop-up note of a comment that is gone would still carry its words.
+  for (let i = annots.length - 1; i >= 0; i--) { const up = annots.get(i).get("Parent"); if (up.isIndirect() && gone.has(up.asIndirect())) annots.delete(i); }
   if (body) appendContent(doc, obj, body);
+}
+
+// Takes the words, pictures and links under an erased area out of the page itself, then checks that no words are left there.
+function eraseUnder(doc, index, it) {
+  const obj = doc.findPage(index);
+  let page = doc.loadPage(index);
+  const b = page.getBounds(), T = page.getTransform(), side = norm(it.angle || 0) % 180 !== 0;
+  const w = side ? it.h : it.w, h = side ? it.w : it.h, x = it.x + it.w / 2 - w / 2 + b[0], y = it.y + it.h / 2 - h / 2 + b[1];
+  const annots = obj.get("Annots");
+  if (annots.isArray()) for (let i = annots.length - 1; i >= 0; i--) {
+    const R = annots.get(i).get("Rect");
+    if (!R.isArray()) continue;
+    const c = [pt(T, R.get(0).asNumber(), R.get(1).asNumber()), pt(T, R.get(2).asNumber(), R.get(3).asNumber())];
+    if (Math.min(c[0][0], c[1][0]) < x + w && Math.max(c[0][0], c[1][0]) > x && Math.min(c[0][1], c[1][1]) < y + h && Math.max(c[0][1], c[1][1]) > y) annots.delete(i);
+  }
+  page.destroy(); page = doc.loadPage(index);
+  const a = page.createAnnotation("Redact");
+  a.setQuadPoints([[x, y, x + w, y, x, y + h, x + w, y + h]]);
+  page.applyRedactions(false, 2, 1, 0);
+  page.destroy();
+  obj.delete("Thumb");
+  page = doc.loadPage(index);
+  let left = 0;
+  page.toStructuredText("preserve-whitespace").walk({ onChar(c, _o, _f, _s, q) { const mx = (q[0] + q[6]) / 2, my = (q[1] + q[7]) / 2; if (c.trim() && mx > x && mx < x + w && my > y && my < y + h) left++; } });
+  page.destroy();
+  if (left) throw new Error(`Some text under an erased area on page ${index + 1} could not be removed.`);
 }
 
 function stampItems(doc, index, items) {
@@ -1209,7 +1240,16 @@ export function build({ pages, forms = {}, compress, targetBytes }, progress = (
       const r = obj.getInheritable("Rotate");
       obj.put("Rotate", norm((r.isNumber() ? r.asNumber() : 0) + p.rot));
     }
-    if (p.items && p.items.length) { settleUnder(out, i, p.items); stampItems(out, i, p.items); }
+    if (p.items && p.items.length) { 
+      settleUnder(out, i, p.items);
+      let from = 0;
+      p.items.forEach((it, k) => {
+        if (it.kind !== "white") return;
+        if (k > from) stampItems(out, i, p.items.slice(from, k));
+        eraseUnder(out, i, it); from = k;
+      });
+      stampItems(out, i, p.items.slice(from));
+    }
   });
 
   const save = (doc, small) => doc.saveToBuffer(small
