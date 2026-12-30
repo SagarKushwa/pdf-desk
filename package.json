@@ -1,6 +1,6 @@
 {
   "name": "pdf-desk",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "A PDF editor in one HTML file",
   "scripts": {
     "build": "node build.mjs"

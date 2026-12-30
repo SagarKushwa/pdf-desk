@@ -216,6 +216,7 @@ select{border:1px solid #93a5a6;border-radius:5px;padding:7px 8px;background:#ff
 .fine a{color:var(--go)}
 .psize{border:1px solid var(--line);background:#fff;border-radius:8px;padding:8px 12px;font-variant-numeric:tabular-nums}
 .psize b{font-size:15px}.psize span{margin-left:8px;color:var(--soft)}.psize small{display:block;color:var(--soft);font-size:13px}
+.snote{background:#fff6de;border:1px solid #ecd9a4;border-radius:8px;padding:8px 12px;font-size:13px;margin-bottom:10px}
 
 @media(max-width:700px){
 body{height:100dvh}
@@ -1176,7 +1177,7 @@ function shapeOps(it) {
 }
 
 // src/main.js
-var VERSION = "1.4";
+var VERSION = "1.5";
 var $ = (s, r = document) => r.querySelector(s);
 var el = (tag, props = {}, ...kids) => {
   const n = document.createElement(tag);
@@ -3216,9 +3217,9 @@ function markSide(s) {
 }
 var inch = (v) => 1 / 72 / v;
 var SCALES = [
-  ["Architectural", [[`1/16" = 1'-0"`, inch(1 / 16)], [`3/32" = 1'-0"`, inch(3 / 32)], [`1/8" = 1'-0"`, inch(1 / 8)], [`3/16" = 1'-0"`, inch(3 / 16)], [`1/4" = 1'-0"`, inch(1 / 4)], [`3/8" = 1'-0"`, inch(3 / 8)], [`1/2" = 1'-0"`, inch(1 / 2)], [`3/4" = 1'-0"`, inch(3 / 4)], [`1" = 1'-0"`, inch(1)], [`1 1/2" = 1'-0"`, inch(1.5)], [`3" = 1'-0"`, inch(3)]], "ft"],
-  ["Engineering", [10, 20, 30, 40, 50, 60, 100].map((n) => [`1" = ${n}'`, n / 72]), "ft"],
-  ["Metric", [20, 25, 50, 75, 100, 200, 250, 500, 1e3].map((n) => [`1:${n}`, n * 0.0254 / 72]), "m"]
+  ["Architectural (US building plans)", [[`1/16" = 1'-0"`, inch(1 / 16)], [`3/32" = 1'-0"`, inch(3 / 32)], [`1/8" = 1'-0"`, inch(1 / 8)], [`3/16" = 1'-0"`, inch(3 / 16)], [`1/4" = 1'-0"`, inch(1 / 4)], [`3/8" = 1'-0"`, inch(3 / 8)], [`1/2" = 1'-0"`, inch(1 / 2)], [`3/4" = 1'-0"`, inch(3 / 4)], [`1" = 1'-0"`, inch(1)], [`1 1/2" = 1'-0"`, inch(1.5)], [`3" = 1'-0"`, inch(3)]], "ft"],
+  ["Engineering (US site plans and roads)", [10, 20, 30, 40, 50, 60, 100].map((n) => [`1" = ${n}'`, n / 72]), "ft"],
+  ["Metric (plans in metres)", [20, 25, 50, 75, 100, 200, 250, 500, 1e3].map((n) => [`1:${n}`, n * 0.0254 / 72]), "m"]
 ];
 var setScale = (ids, sc) => commit(state.pages.map((p) => ids && !ids.includes(p.id) ? p : { ...p, scale: sc, items: p.items.map((i2) => i2.per ? { ...i2, per: sc.per, unit: sc.unit } : i2) }));
 var PAPERS = [
@@ -3248,6 +3249,14 @@ function pageSize(p) {
     p.scale ? el("small", {}, `Real size: ${lengthText(pw(p) * p.scale.per, p.scale.unit)} \xD7 ${lengthText(ph(p) * p.scale.per, p.scale.unit)}`) : ""
   );
 }
+function scaleNote(sc) {
+  const box = (...k) => el("div", { class: "snote", role: "status" }, ...k);
+  if (!sc) return box("A drawing scale says how much smaller the plan is than real life. Pick the one printed on your plan. It is not a unit.");
+  const [, a, n] = sc.label.match(/^(?:(.+)" = 1'-0"|1:(\d+))$/) || [], big = sc.label.match(/^1" = (\d+)'$/);
+  const eg = sc.unit === "m" ? ["5 cm", 50 / 25.4 * 72] : ["2 inches", 144];
+  const means = a ? `${a} ${a === "3" || a === "1 1/2" ? "inches" : "inch"} on the page is 1 foot in real life.` : n ? `1 cm on the page is ${n < 100 ? `${n} cm` : `${n / 100} m`} in real life.` : big ? `1 inch on the page is ${big[1]} feet in real life.` : "Worked out from the length you gave.";
+  return box(el("b", {}, means), ` So a line ${eg[0]} long on the page is really ${lengthText(eg[1] * sc.per, sc.unit)}.`);
+}
 function measureSide(s) {
   const p = state.pages[current];
   if (!p) return;
@@ -3269,11 +3278,12 @@ function measureSide(s) {
   );
   s.replaceChildren(
     el("h2", {}, "Measure"),
-    el("p", {}, "The scale is usually printed in the title block. Check one known dimension first, because a plan printed at half size measures wrong."),
+    el("p", {}, now ? "Check one known dimension first, because a plan printed at half size measures wrong." : "Get real distances from a plan. First choose its scale, which is usually printed in the title block."),
     el("h3", {}, `Size of page ${current + 1}`),
     pageSize(p),
     el("h3", {}, `Scale of page ${current + 1}`),
     sel,
+    scaleNote(now),
     btn("Set from a known length", () => pickTool("known"), tool2.measure === "known" ? "on" : ""),
     now && many ? btn("Use this scale on all pages", () => {
       setScale(null, now);

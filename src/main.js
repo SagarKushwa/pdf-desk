@@ -1,7 +1,7 @@
 import { zipSync } from "fflate";
 import { shapeOps, lengthText } from "./shapes.js";
 
-const VERSION = "1.4";
+const VERSION = "1.5";
 
 /* ================= engine link ================= */
 const $ = (s, r = document) => r.querySelector(s);
@@ -1315,9 +1315,9 @@ function markSide(s) {
 
 const inch = (v) => 1 / 72 / v;
 const SCALES = [
-  ["Architectural", [['1/16" = 1\'-0"', inch(1 / 16)], ['3/32" = 1\'-0"', inch(3 / 32)], ['1/8" = 1\'-0"', inch(1 / 8)], ['3/16" = 1\'-0"', inch(3 / 16)], ['1/4" = 1\'-0"', inch(1 / 4)], ['3/8" = 1\'-0"', inch(3 / 8)], ['1/2" = 1\'-0"', inch(1 / 2)], ['3/4" = 1\'-0"', inch(3 / 4)], ['1" = 1\'-0"', inch(1)], ['1 1/2" = 1\'-0"', inch(1.5)], ['3" = 1\'-0"', inch(3)]], "ft"],
-  ["Engineering", [10, 20, 30, 40, 50, 60, 100].map((n) => [`1" = ${n}'`, n / 72]), "ft"],
-  ["Metric", [20, 25, 50, 75, 100, 200, 250, 500, 1000].map((n) => [`1:${n}`, (n * 0.0254) / 72]), "m"],
+  ["Architectural (US building plans)", [['1/16" = 1\'-0"', inch(1 / 16)], ['3/32" = 1\'-0"', inch(3 / 32)], ['1/8" = 1\'-0"', inch(1 / 8)], ['3/16" = 1\'-0"', inch(3 / 16)], ['1/4" = 1\'-0"', inch(1 / 4)], ['3/8" = 1\'-0"', inch(3 / 8)], ['1/2" = 1\'-0"', inch(1 / 2)], ['3/4" = 1\'-0"', inch(3 / 4)], ['1" = 1\'-0"', inch(1)], ['1 1/2" = 1\'-0"', inch(1.5)], ['3" = 1\'-0"', inch(3)]], "ft"],
+  ["Engineering (US site plans and roads)", [10, 20, 30, 40, 50, 60, 100].map((n) => [`1" = ${n}'`, n / 72]), "ft"],
+  ["Metric (plans in metres)", [20, 25, 50, 75, 100, 200, 250, 500, 1000].map((n) => [`1:${n}`, (n * 0.0254) / 72]), "m"],
 ];
 const setScale = (ids, sc) => commit(state.pages.map((p) => (ids && !ids.includes(p.id) ? p : { ...p, scale: sc, items: p.items.map((i) => (i.per ? { ...i, per: sc.per, unit: sc.unit } : i)) })));
 // Paper sizes people know by name, in inches, short side first.
@@ -1329,6 +1329,15 @@ function pageSize(p) {
   return el("div", { class: "psize" }, el("b", {}, `${r(w)} × ${r(h)} in`), name ? el("span", {}, name) : "", el("small", {}, `${Math.round(w * 25.4)} × ${Math.round(h * 25.4)} mm, width × height`),
     p.scale ? el("small", {}, `Real size: ${lengthText(pw(p) * p.scale.per, p.scale.unit)} × ${lengthText(ph(p) * p.scale.per, p.scale.unit)}`) : "");
 }
+// Says in plain words what the chosen scale means.
+function scaleNote(sc) {
+  const box = (...k) => el("div", { class: "snote", role: "status" }, ...k);
+  if (!sc) return box("A drawing scale says how much smaller the plan is than real life. Pick the one printed on your plan. It is not a unit.");
+  const [, a, n] = sc.label.match(/^(?:(.+)" = 1'-0"|1:(\d+))$/) || [], big = sc.label.match(/^1" = (\d+)'$/);
+  const eg = sc.unit === "m" ? ["5 cm", (50 / 25.4) * 72] : ["2 inches", 144];
+  const means = a ? `${a} ${a === "3" || a === "1 1/2" ? "inches" : "inch"} on the page is 1 foot in real life.` : n ? `1 cm on the page is ${n < 100 ? `${n} cm` : `${n / 100} m`} in real life.` : big ? `1 inch on the page is ${big[1]} feet in real life.` : "Worked out from the length you gave.";
+  return box(el("b", {}, means), ` So a line ${eg[0]} long on the page is really ${lengthText(eg[1] * sc.per, sc.unit)}.`);
+}
 function measureSide(s) {
   const p = state.pages[current]; if (!p) return;
   const now = p.scale, many = state.pages.length > 1;
@@ -1336,9 +1345,9 @@ function measureSide(s) {
   document.body.classList.toggle("drawing", drawing());
   const sel = el("select", { "aria-label": "Scale", onchange: () => { const [g, i] = sel.value.split("|").map(Number); if (sel.value === "") return; const [label, per] = SCALES[g][1][i]; if (!tool2.measure || tool2.measure === "known") tool2.measure = "dist"; setScale([p.id], { label, per, unit: SCALES[g][2] }); pickTool(tool2.measure); } },
     el("option", { value: "" }, now ? now.label : "Choose the scale"), ...SCALES.map(([n, list], g) => el("optgroup", { label: n }, ...list.map(([l], i) => el("option", { value: g + "|" + i, selected: now?.label === l }, l)))));
-  s.replaceChildren(el("h2", {}, "Measure"), el("p", {}, "The scale is usually printed in the title block. Check one known dimension first, because a plan printed at half size measures wrong."),
+  s.replaceChildren(el("h2", {}, "Measure"), el("p", {}, now ? "Check one known dimension first, because a plan printed at half size measures wrong." : "Get real distances from a plan. First choose its scale, which is usually printed in the title block."),
     el("h3", {}, `Size of page ${current + 1}`), pageSize(p),
-    el("h3", {}, `Scale of page ${current + 1}`), sel,
+    el("h3", {}, `Scale of page ${current + 1}`), sel, scaleNote(now),
     btn("Set from a known length", () => pickTool("known"), tool2.measure === "known" ? "on" : ""),
     now && many ? btn("Use this scale on all pages", () => { setScale(null, now); side(); toast(`All pages now use ${now.label}.`); }) : "",
     el("h3", {}, "Measure"), toolGrid(GAUGES, !now), now ? el("p", {}, "Use Select to move an end point. The number updates.") : el("p", {}, "Choose the scale to turn these on."));
