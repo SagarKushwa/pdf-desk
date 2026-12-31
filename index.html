@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-ZxPA0y9SGfb9GBXAyng/Ttk3C3Z+JcDMsWhmioaOaWM=' blob: 'wasm-unsafe-eval'; worker-src blob: 'self'; manifest-src 'self'; style-src 'unsafe-inline'; img-src data: blob: 'self'; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-tA+3lUVNjsCX3S/LMuiQZZpu6kSC0odyddCYXIVYmMU=' blob: 'wasm-unsafe-eval'; worker-src blob: 'self'; manifest-src 'self'; style-src 'unsafe-inline'; img-src data: blob: 'self'; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="description" content="Edit, sign, fill, mark up, measure, combine and compress PDFs in your browser. Files stay on your computer.">
 <title>PDF Desk</title>
@@ -1183,7 +1183,7 @@ function shapeOps(it) {
 }
 
 // src/main.js
-var VERSION = "1.12";
+var VERSION = "1.13";
 var $ = (s, r = document) => r.querySelector(s);
 var el = (tag, props = {}, ...kids) => {
   const n = document.createElement(tag);
@@ -1546,13 +1546,14 @@ function choose(target = {}) {
   $("#pick").click();
 }
 $("#pick").onchange = (e) => openFiles(e.target.files, pickTarget);
+var mayClose = async () => !dirty() || dialog((f, close) => f.append(
+  el("h2", {}, "Open another file?"),
+  el("p", {}, "You have changes that haven't been saved. Opening another file closes this one."),
+  actions(btn("Keep working", () => close(false)), btn("Close without saving", () => close(true), "danger"))
+));
 async function openNew() {
   if (state.pages.length) {
-    if (dirty() && !await dialog((f, close) => f.append(
-      el("h2", {}, "Open another file?"),
-      el("p", {}, "You have changes that haven't been saved. Opening another file closes this one."),
-      actions(btn("Keep working", () => close(false)), btn("Close without saving", () => close(true), "danger"))
-    ))) return;
+    if (!await mayClose()) return;
     pickTarget = {};
     $("#pick").value = "";
     $("#pick").onchange = (e) => {
@@ -4135,6 +4136,35 @@ $("#ver").textContent = `Version ${VERSION}`;
 offerLast();
 var offer = null;
 var copying = false;
+var launching = 0;
+var turnOf = Promise.resolve();
+window.launchQueue?.setConsumer(({ files }) => {
+  if (files?.length) {
+    launching++;
+    turnOf = turnOf.then(() => handed(files));
+  }
+});
+async function handed(files) {
+  try {
+    let got;
+    try {
+      got = await Promise.all(files.map((h) => h.getFile()));
+    } catch (e) {
+      console.warn(e);
+      return toast(e.name === "NotAllowedError" ? "The browser was not allowed to open that file. Click Choose files and pick it there." : "That file could not be read. It may have been moved or renamed. Click Choose files and pick it there.", "bad");
+    }
+    if (state.pages.length) {
+      if ($("#dlg").open) return toast("Finish what is open here first, then open the other file again.", "bad");
+      if (pop && !await settled() || !await mayClose()) return;
+      reset();
+    }
+    await openFiles(got);
+  } catch (e) {
+    fail("Could not open that file.")(e);
+  } finally {
+    launching--;
+  }
+}
 addEventListener("beforeinstallprompt", (e) => {
   e.preventDefault();
   offer = e;
@@ -4143,7 +4173,7 @@ addEventListener("beforeinstallprompt", (e) => {
 addEventListener("appinstalled", () => {
   offer = null;
   $("#install").hidden = true;
-  toast("PDF Desk is installed. You can open it from your desktop or Start menu.", "good");
+  toast("PDF Desk is installed. Open it from your desktop or Start menu, or right-click a PDF and choose Open with.", "good");
 });
 $("#install button").onclick = async () => {
   const e = offer;
@@ -4164,7 +4194,7 @@ if (/^https?:$/.test(location.protocol) && window.top === window) {
 async function keepCopy() {
   if (copying || !navigator.serviceWorker) return;
   copying = true;
-  const idle = () => !state.pages.length && $("#busy").hidden && !$("#dlg").open;
+  const idle = () => !launching && !state.pages.length && $("#busy").hidden && !$("#dlg").open;
   let had = !!navigator.serviceWorker.controller, asked = false;
   navigator.serviceWorker.addEventListener("controllerchange", () => {
     if (had && asked && idle()) location.reload();

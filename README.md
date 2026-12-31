@@ -19,7 +19,7 @@ It saves a new copy. Your original is never changed.
 
 Open `index.html` in a current version of Chrome or Edge. It is one file, so you can also download it and use it offline.
 
-On the website, "Install app" on the start screen gives PDF Desk its own window and icon. It then also opens without internet and updates itself.
+On the website, "Install app" on the start screen gives PDF Desk its own window and icon. It then also opens without internet and updates itself. In Windows it also appears under "Open with" when you right-click a PDF.
 
 ## Good to know
 

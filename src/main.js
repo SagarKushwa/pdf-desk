@@ -1,7 +1,7 @@
 import { zipSync } from "fflate";
 import { shapeOps, lengthText } from "./shapes.js";
 
-const VERSION = "1.12";
+const VERSION = "1.13";
 
 /* ================= engine link ================= */
 const $ = (s, r = document) => r.querySelector(s);
@@ -271,10 +271,11 @@ const askPassword = (name, wrong) => dialog((f, close) => {
 let pickTarget = {};
 function choose(target = {}) { pickTarget = target; $("#pick").value = ""; $("#pick").click(); }
 $("#pick").onchange = (e) => openFiles(e.target.files, pickTarget);
+const mayClose = async () => !dirty() || dialog((f, close) => f.append(el("h2", {}, "Open another file?"), el("p", {}, "You have changes that haven't been saved. Opening another file closes this one."),
+  actions(btn("Keep working", () => close(false)), btn("Close without saving", () => close(true), "danger"))));
 async function openNew() {
   if (state.pages.length) {
-    if (dirty() && !(await dialog((f, close) => f.append(el("h2", {}, "Open another file?"), el("p", {}, "You have changes that haven't been saved. Opening another file closes this one."),
-      actions(btn("Keep working", () => close(false)), btn("Close without saving", () => close(true), "danger")))))) return;
+    if (!(await mayClose())) return;
     pickTarget = {}; $("#pick").value = "";
     $("#pick").onchange = (e) => { $("#pick").onchange = (ev) => openFiles(ev.target.files, pickTarget); if (e.target.files.length) { reset(); openFiles(e.target.files); } };
     $("#pick").click();
@@ -1843,9 +1844,21 @@ offerLast();
 
 /* ================= installing from the website ================= */
 // The file on disk has no server behind it, so all of this is only for the website.
-let offer = null, copying = false;
+let offer = null, copying = false, launching = 0, turnOf = Promise.resolve();
+// "Open with PDF Desk" in Windows: the browser opens a new window of the installed app and hands it the file.
+window.launchQueue?.setConsumer(({ files }) => { if (files?.length) { launching++; turnOf = turnOf.then(() => handed(files)); } });
+async function handed(files) {
+  try {
+    let got;
+    try { got = await Promise.all(files.map((h) => h.getFile())); }
+    catch (e) { console.warn(e); return toast(e.name === "NotAllowedError" ? "The browser was not allowed to open that file. Click Choose files and pick it there." : "That file could not be read. It may have been moved or renamed. Click Choose files and pick it there.", "bad"); }
+    if (state.pages.length) { if ($("#dlg").open) return toast("Finish what is open here first, then open the other file again.", "bad"); if ((pop && !(await settled())) || !(await mayClose())) return; reset(); }
+    await openFiles(got);
+  } catch (e) { fail("Could not open that file.")(e); }
+  finally { launching--; }
+}
 addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); offer = e; $("#install").hidden = false; });
-addEventListener("appinstalled", () => { offer = null; $("#install").hidden = true; toast("PDF Desk is installed. You can open it from your desktop or Start menu.", "good"); });
+addEventListener("appinstalled", () => { offer = null; $("#install").hidden = true; toast("PDF Desk is installed. Open it from your desktop or Start menu, or right-click a PDF and choose Open with.", "good"); });
 $("#install button").onclick = async () => {
   const e = offer; if (!e) return;
   offer = null; $("#install").hidden = true; // the browser lets each offer be used once and makes a new one later
@@ -1859,7 +1872,7 @@ if (/^https?:$/.test(location.protocol) && window.top === window) {
 async function keepCopy() {
   if (copying || !navigator.serviceWorker) return;
   copying = true;
-  const idle = () => !state.pages.length && $("#busy").hidden && !$("#dlg").open;
+  const idle = () => !launching && !state.pages.length && $("#busy").hidden && !$("#dlg").open;
   let had = !!navigator.serviceWorker.controller, asked = false;
   // A new version takes over only while nothing is open, so work is never interrupted.
   navigator.serviceWorker.addEventListener("controllerchange", () => { if (had && asked && idle()) location.reload(); had = true; });
