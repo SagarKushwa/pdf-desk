@@ -42,9 +42,16 @@ try {
   closeAll(); await nap(2000); shot("7-close-question"); check("asks before closing unsaved work", running() > 0); ps(`Stop-Process -Name 'PDF Desk' -Force`); await nap(2000);
   await new Promise((k) => srv.listen(PORT, "127.0.0.1", k)); // from here on there is an update
   p = await start(F); check("offers the unsaved work", await until(() => p.isVisible("text=Continue where you left off?"), 15000)); shot("8-offer"); await p.click("#dlg .primary"); await nap(2500); check("brings it back", (await p.locator(".item").count()) === 1); 
-  const pend = path.join(process.env.LOCALAPPDATA, "pdf-desk-updater", "pending", "update-info.json"); check("fetches the update by itself", await until(() => fs.existsSync(pend), 120000), JSON.stringify([...new Set(asked)])); check("still the old version while in use", version() === v1, version());
+  const dlg = () => ps("(New-Object -ComObject WScript.Shell).AppActivate('Update PDF Desk')") === "True", told = path.join(process.env.APPDATA, "PDF Desk", "update.json"), got = () => asked.some((u) => u.endsWith(".exe") || u.includes(".exe "));
+  check("asks about the new version", await until(dlg, 30000)); shot("8b-ask"); await nap(6000); check("fetches nothing before the answer", !got(), JSON.stringify(asked)); dlg(); keys("{ESC}");
+  check("Not now is kept", await until(() => JSON.parse(fs.readFileSync(told)).yes === false, 8000)); await nap(3000); check("fetches nothing after Not now", !got());
+  for (let i = 0; i < 3 && running(); i++) { ps(`Stop-Process -Name 'PDF Desk' -Force`); await nap(1500); }
+  p = await start(); check("does not ask again the same day", !(await until(dlg, 14000))); for (let i = 0; i < 6 && running(); i++) { closeAll(); await nap(1500); } check("Not now installs nothing", version() === v1, version());
+  fs.rmSync(told); p = await start(F); await until(() => p.isVisible("text=Continue where you left off?"), 15000); await p.click("#dlg .primary"); // as on a later day
+  check("asks again later", await until(dlg, 30000)); dlg(); keys("{ENTER}"); await nap(1000); shot("8c-yes");
+  const pend = path.join(process.env.LOCALAPPDATA, "pdf-desk-updater", "pending", "update-info.json"); check("fetches the update after a yes", await until(() => fs.existsSync(pend), 120000), JSON.stringify([...new Set(asked)])); check("still the old version while in use", version() === v1, version());
   ps(`Stop-Process -Name 'PDF Desk' -Force`); await nap(2000); check("a crash installs nothing", version() === v1); // the update must wait for a normal close
-  p = await start(); await nap(12000); for (let i = 0; i < 6 && running(); i++) { closeAll(); await nap(1500); }
+  p = await start(); await nap(14000); check("a yes is not asked twice", !dlg()); for (let i = 0; i < 6 && running(); i++) { closeAll(); await nap(1500); }
   const v2 = await until(() => { const v = version(); return v !== v1 && /^\d/.test(v) && v; }, 90000); check("installs it after closing", !!v2, `${v1} -> ${version()}`); await until(() => !+ps(`@(Get-Process | Where-Object Path -like '*pdf-desk-updater*').Count`), 60000); await nap(3000);
   check("one entry in the list of programs", +ps(`@(Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' | Where-Object DisplayName -like 'PDF Desk*').Count`) === 1); check("Open with is still there", /PDF Desk\.exe" "%1"/.test(reg("Classes\\PDFDesk.pdf\\shell\\open\\command")));
   p = await start(F); check("the new version starts and still has the unsaved work", await until(() => p.isVisible("text=Continue where you left off?"), 20000)); shot("9-updated"); await p.click("text=Discard changes"); await nap(1500);

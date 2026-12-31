@@ -1,4 +1,4 @@
-# Builds the Windows program, tests it on Windows (install, use, update itself, uninstall) and publishes the installer
+# Builds the Windows program, tests it on Windows (install, use, offer and install an update, uninstall) and publishes the installer
 # as a release. Publishing happens only from main, once for each new version in windows/package.json.
 name: Windows program
 on:
@@ -62,5 +62,5 @@ jobs:
         run: |
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then echo "$TAG is out already."; exit 0; fi
           gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest --title "PDF Desk for Windows ${TAG#v}" \
-            --notes "Download the .exe and open it. Windows may warn about an unknown publisher: choose More info, then Run anyway. Installed copies update themselves." \
+            --notes "Download the .exe and open it. Windows may warn about an unknown publisher: choose More info, then Run anyway. Installed copies offer the update by themselves." \
             *.exe *.blockmap latest.yml

@@ -35,21 +35,34 @@ function start() {
   s.setPermissionCheckHandler((w, what) => may(what));
   s.on("file-system-access-restricted", (e, d, done) => done("tryAgain"));
   openWindow(mine);
-  if (app.isPackaged) setTimeout(update, 5000);
+  if (app.isPackaged) setTimeout(() => update().catch((e) => console.warn("No update:", e.message)), 5000);
 }
 
 /* ---------- updates ---------- */
-// Looks for a newer installer once per start, fetches it quietly and runs it after the last window is closed.
-// It sends nothing about the person or their PDFs. Without internet it simply tries again at the next start.
-function update() {
-  try {
-    const { autoUpdater } = require("electron-updater");
-    autoUpdater.logger = null;
-    autoUpdater.autoDownload = autoUpdater.autoInstallOnAppQuit = true;
-    autoUpdater.allowDowngrade = autoUpdater.allowPrerelease = false;
-    autoUpdater.on("error", (e) => console.warn("No update:", e?.message));
-    autoUpdater.checkForUpdates().then((r) => r?.downloadPromise).catch(() => {}); // told by "error" already
-  } catch (e) { console.warn("No update:", e.message); }
+// Looks for a new version once per start and asks. Only after a yes is it fetched, and it goes in when PDF Desk is closed,
+// so work is never interrupted. It sends nothing about the person or their PDFs.
+const answerFile = () => path.join(app.getPath("userData"), "update.json"); // { version, yes, t }
+function lastAnswer(version) { try { const a = JSON.parse(fs.readFileSync(answerFile(), "utf8")); return a.version === version ? a : null; } catch { return null; } }
+const anyWindow = () => BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0];
+async function update() {
+  const { autoUpdater } = require("electron-updater");
+  autoUpdater.logger = null;
+  autoUpdater.autoDownload = autoUpdater.allowDowngrade = autoUpdater.allowPrerelease = false;
+  autoUpdater.autoInstallOnAppQuit = true;
+  autoUpdater.on("error", (e) => console.warn("No update:", e?.message));
+  let found; try { found = await autoUpdater.checkForUpdates(); } catch { return; } // no internet: it looks again at the next start
+  if (!found?.isUpdateAvailable || !anyWindow()) return;
+  const { version } = found.updateInfo, before = lastAnswer(version);
+  if (!before?.yes) { // a yes still counts if PDF Desk was ended before the update went in
+    if (before && Math.abs(Date.now() - before.t) < 864e5) return; // after "Not now" it waits a day
+    const { response } = await dialog.showMessageBox(anyWindow(), { type: "question", title: "Update PDF Desk", message: `PDF Desk ${version} is available. Do you want to update?`, detail: `You have version ${app.getVersion()}. The update downloads while you work and is installed when you close PDF Desk.`, buttons: ["Update", "Not now"], defaultId: 0, cancelId: 1, noLink: true });
+    try { fs.writeFileSync(answerFile(), JSON.stringify({ version, yes: response === 0, t: Date.now() })); } catch {}
+    if (response !== 0) return;
+  }
+  const bar = (v) => { for (const w of BrowserWindow.getAllWindows()) w.setProgressBar(v); };
+  autoUpdater.on("download-progress", (p) => bar(p.percent / 100));
+  try { await autoUpdater.downloadUpdate(); bar(-1); }
+  catch { bar(-1); if (!before?.yes && anyWindow()) dialog.showMessageBox(anyWindow(), { type: "warning", title: "Update PDF Desk", message: "The update could not be downloaded.", detail: "You can keep working. PDF Desk tries again the next time you start it.", buttons: ["OK"], noLink: true }); }
 }
 
 /* ---------- windows ---------- */
