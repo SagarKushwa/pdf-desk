@@ -212,7 +212,7 @@ function readGlyphs(page) {
         const sx = Math.hypot(m[0], m[1]), dx = m[0] / sx, dy = m[1] / sx, key = near(m[4], m[5]);
         const old = at.get(key);
         at.set(key, { gid, sx, sy: Math.abs(m[2] * dy - m[3] * dx), skew: m[2] * dx + m[3] * dy, stroke: stroke || (old && old.stroke) || false });
-        if (gid >= 0 && uni > 0) {
+        if (gid >= 0 && uni > 0 && uni !== 0xfffd) {
           let f = byFont.get(font.pointer);
           if (!f) byFont.set(font.pointer, (f = new Map()));
           if (!f.has(uni)) f.set(uni, gid);
@@ -270,6 +270,8 @@ function readSegments(page) {
       }
       const prev = cur.chars.at(-1);
       const ch = { c: blank ? " " : c, along, adv, g, brk: !prev || prev.c === " ", cx: (quad[0] + quad[2] + quad[4] + quad[6]) / 4, cy: (quad[1] + quad[3] + quad[5] + quad[7]) / 4 };
+      // Fonts that claim giant letters: go by the baseline instead.
+      if (Math.hypot(quad[4] - quad[0], quad[5] - quad[1]) > size * 2) { ch.cx = o[0] + dir[0] * adv / 2 + dir[1] * size * 0.3; ch.cy = o[1] + dir[1] * adv / 2 - dir[0] * size * 0.3; }
       if (prev) prev.next = ch;
       cur.chars.push(ch);
       cur.end = along + adv;
@@ -278,6 +280,9 @@ function readSegments(page) {
   });
   flush();
   st.destroy();
+  // Letters all drawn on one spot, with no width, can't be seen.
+  const flat = (s) => s.chars.length > 2 && s.chars.every((c) => c.adv < s.size * 0.002 && Math.abs(c.along - s.chars[0].along) < 0.01);
+  for (let i = segs.length; i--; ) if (flat(segs[i])) segs.splice(i, 1);
   segs.forEach((s, i) => {
     s.id = i;
     s.text = s.chars.map((c) => c.c).join("");
@@ -346,7 +351,7 @@ const inkCache = new Map();
 // Trimmed-down fonts keep empty slots for letters they dropped; draw the glyph to see if it is really there.
 function glyphHasInk(font, gid) {
   const key = font.pointer + ":" + gid;
-  if (inkCache.has(key)) return inkCache.get(key);
+  if (inkCache.has(key)) return inkCache.get(key).ok;
   let ok = false;
   try {
     const pix = new mupdf.Pixmap(ColorSpace.DeviceGray, [0, 0, 48, 48], false);
@@ -359,7 +364,7 @@ function glyphHasInk(font, gid) {
     ok = pix.getPixels().some((v) => v < 200);
     pix.destroy();
   } catch { ok = false; }
-  inkCache.set(key, ok);
+  inkCache.set(key, { ok, font });
   return ok;
 }
 
@@ -378,17 +383,21 @@ function encode(font, str, known) {
   return { glyphs: out };
 }
 
+// A font that isn't inside the PDF is only a stand-in here: its letters can't be named by number in the new text.
 const reuse = new Map();
 let scratch = null;
 function reusable(font) {
   if (!reuse.has(font.pointer)) {
     let ok = true;
-    try { scratch ||= new mupdf.PDFDocument(); ok = scratch.addFont(font).get("DescendantFonts", 0).isDictionary(); } catch { ok = false; }
-    reuse.set(font.pointer, ok);
+    try { scratch ||= new mupdf.PDFDocument(); const D = scratch.addFont(font).get("DescendantFonts", 0), f = D.isDictionary() && D.get("FontDescriptor"); ok = !!f && ["FontFile", "FontFile2", "FontFile3"].some((k) => !f.get(k).isNull()); } catch { ok = false; }
+    // Holding on to the font keeps its number from being given to another one.
+    reuse.set(font.pointer, { ok, font });
   }
-  return reuse.get(font.pointer);
+  return reuse.get(font.pointer).ok;
 }
 
+const UNREADABLE = "This PDF doesn't say which letters these are, so this text can't be rewritten. You can erase it and use Add text instead.";
+let wideFont = null;
 function chooseFont(str, own, known, style) {
   if (own && reusable(own)) {
     // Type 3 fonts are drawings, not font files, and can't be reused.
@@ -398,7 +407,11 @@ function chooseFont(str, own, known, style) {
   const font = baseFont(style);
   const r = encode(font, str, null);
   if (r.glyphs) return { font, glyphs: r.glyphs, own: false };
-  throw new Error(`The character “${r.missing}” can't be written with the built-in fonts.`);
+  // Chinese, Japanese, Korean and other letters the everyday fonts lack.
+  wideFont ||= new mupdf.Font("zh-Hans");
+  const w = encode(wideFont, str, null);
+  if (w.glyphs) return { font: wideFont, glyphs: w.glyphs, own: false };
+  throw new Error(r.missing === "\ufffd" ? UNREADABLE : `The character “${r.missing}” can't be written with the built-in fonts.`);
 }
 
 function resourcesOf(doc, obj) {
@@ -435,11 +448,23 @@ const fontRefs = new WeakMap();
 function fontRef(doc, font, glyphs) {
   let m = fontRefs.get(doc);
   if (!m) fontRefs.set(doc, (m = new Map()));
-  if (!m.has(font.pointer)) m.set(font.pointer, { ref: doc.addFont(font), keep: font, uni: new Map() });
+  if (!m.has(font.pointer)) {
+    // Two copies of the same font end up as one font in the file, and so must share one letter list.
+    const ref = doc.addFont(font), id = "o" + ref.asIndirect();
+    if (!m.has(id)) m.set(id, { ref, keep: [], uni: new Map() });
+    m.get(id).keep.push(font);
+    m.set(font.pointer, m.get(id));
+  }
   const f = m.get(font.pointer);
   // Trimmed fonts don't know which letter each shape is, so record it: keeps the text searchable and copyable.
   let grew = false;
   for (const g of glyphs) if (g.gid >= 0 && !f.uni.has(g.gid)) { f.uni.set(g.gid, g.ch); grew = true; }
+  if (grew && f.used) {
+    // The page may already be on screen with the shorter list, so start a fresh entry for the longer one.
+    const n = doc.newDictionary();
+    f.ref.forEach((v, k) => { if (k !== "ToUnicode") n.put(k, v); });
+    f.ref = doc.addObject(n); f.cmap = null; f.used = false;
+  }
   if (grew) {
     const hex = (n) => n.toString(16).padStart(4, "0");
     const rows = [...f.uni].map(([gid, ch]) => `<${hex(gid)}> <${[...Array(ch.length)].map((_, i) => hex(ch.charCodeAt(i))).join("")}>`);
@@ -531,7 +556,13 @@ function analyse(src, index) {
     const [u, v] = uv(s.dir, ...s.origin);
     s.u = u; s.v = v;
     let L = s.join && lines.at(-1);
-    if (L && Math.abs(L.v - v) < s.sy * 0.4) {
+    const M = lines.at(-1), ls = M?.chars.at(-1).seg;
+    // Small raised or lowered marks (footnote numbers, squares) belong to the line, and so does what follows them.
+    if (M && M.dir[0] === s.dir[0] && M.dir[1] === s.dir[1] && u - M.u1 > -s.sy * 0.15 && u - M.u1 < M.size * 0.35) {
+      const dv = M.v - v, mark = s.sy < M.size * 0.85 && s.sy > M.size * 0.4 && dv > -M.size * 0.3 && dv < M.size * 0.6 && Math.abs(dv) > M.size * 0.08;
+      if (mark || (ls.rise && Math.abs(dv) < s.sy * 0.05 && Math.abs(s.sy - M.size) < M.size * 0.06)) { L = M; if (mark) s.rise = dv; }
+    }
+    if (L && (s.rise || Math.abs(L.v - v) < s.sy * 0.4)) {
       if (u - L.u1 > s.sy * 0.12) L.chars.push({ c: " ", seg: s, virtual: true });
       L.u1 = u + s.width; L.size = Math.max(L.size, s.sy);
     } else lines.push((L = { u0: u, u1: u + s.width, v, size: s.sy, dir: s.dir, chars: [] }));
@@ -583,6 +614,8 @@ function analyse(src, index) {
     p.top = ls[0].v - z * 0.8; p.bot = ls[n - 1].v + z * 0.22;
     const mids = ls.map((l) => (l.u0 + l.u1) / 2);
     p.centre = n > 1 && Math.max(...mids) - Math.min(...mids) < z * 0.5 && Math.max(...ls.map((l) => l.u0)) - p.u0 > z * 0.6 ? mids[0] : null;
+    // Picking up after a footnote mark or another piece on the same line is not centring.
+    if (p.centre != null && lines.some((l) => !ls.includes(l) && l.dir[0] === d[0] && l.dir[1] === d[1] && Math.abs(l.v - ls[0].v) < z * 0.6 && Math.abs(ls[0].u0 - l.u1) < z * 0.6)) p.centre = null;
     p.justify = p.centre == null && n > 2 && ls.slice(0, -1).every((l) => Math.abs(l.u1 - p.u1) < z * 0.12) && ls.slice(0, -1).filter((l) => {
       // Justified lines have stretched spaces; lines that merely end level do not.
       const i = l.chars.findIndex((c, n) => c.c === " " && !c.virtual && l.chars[n + 1]?.along != null && l.chars[n + 1].seg === c.seg);
@@ -590,7 +623,7 @@ function analyse(src, index) {
     }).length * 2 >= n - 1;
     p.chars = [];
     ls.forEach((l, i) => {
-      if (i && !/[-‐/]$/.test(ls[i - 1].text)) p.chars.push({ c: " ", seg: l.chars[0].seg, virtual: true });
+      if (i && (!/[-‐/]$/.test(ls[i - 1].text) || l.text.startsWith("\ufffd"))) p.chars.push({ c: " ", seg: l.chars[0].seg, virtual: true });
       p.chars.push(...l.chars);
     });
     p.text = p.chars.map((c) => c.c).join("");
@@ -701,11 +734,13 @@ function variant(seg, bold, italic, A) {
   return seg.variants[key];
 }
 
-const styleKey = (s) => [s.sx, s.sy, s.skew, s.stroke, s.color].join();
+const styleKey = (s) => [s.rise || 0, s.sx, s.sy, s.skew, s.stroke, s.color].join();
 
 // One word -> glyphs in its own font where possible, else a close match for that word only.
 function setWord(word, A, notes) {
-  const seg = word[0].seg;
+  const cut = word.findIndex((c) => c.seg !== word[0].seg);
+  // A word can change style half way: keep the original letters of every part that has them.
+  if (cut > 0 && !word.every((c) => c.g && c.g.gid >= 0 && reusable(c.seg.font))) return [...setWord(word.slice(0, cut), A, notes), ...setWord(word.slice(cut), A, notes)];
   if (word.every((c) => c.g && c.g.gid >= 0 && reusable(c.seg.font))) {
     return word.map((c, i) => {
       const n = word[i + 1], s = c.seg, adv = s.font.advanceGlyph(c.g.gid);
@@ -792,8 +827,18 @@ function setParagraph(p, e, A, notes) {
     const begin = () => { line = { words: [], w: 0, first: !lines.length }; lines.push(line); };
     begin();
     for (const word of row) {
-      const g = setWord(word, A, notes);
-      const w = g.reduce((t, x) => t + x.du * x.seg.sx * k, 0);
+      let g = setWord(word, A, notes);
+      const wide = (q) => q.reduce((t, x) => t + x.du * x.seg.sx * k, 0), room = R - Math.min(first, rest);
+      // Longer than a whole line (a web address, Chinese or Japanese text): break it wherever the line is full.
+      while (p.lines.length > 1 && g.length > 1 && room > p.size * 3 && wide(g) > room + p.size * 0.5) {
+        if (line.words.length) { line.soft = true; begin(); }
+        const from = line.first ? first : rest;
+        let n = 1, t = g[0].du * g[0].seg.sx * k;
+        while (n < g.length - 1 && t + g[n].du * g[n].seg.sx * k <= R - from) { t += g[n].du * g[n].seg.sx * k; n++; }
+        line.words.push({ g: g.slice(0, n), w: t, gap: 0 }); line.w = t; begin();
+        g = g.slice(n);
+      }
+      const w = wide(g);
       const last = line.words.at(-1);
       const s = last && last.g.at(-1).seg;
       const gap = last ? (just || p.justify ? s.plainSpace : s.space) * s.sx * k : 0;
@@ -876,12 +921,14 @@ function layoutPage(src, index, edits, noRoom) {
     const pageBottom = Math.max(...[[A.b[0], A.b[1]], [A.b[2], A.b[1]], [A.b[0], A.b[3]], [A.b[2], A.b[3]]].map((c) => uv(d, ...c)[1]));
     let floorWas = was(E), floor = now(E), lowest = was(E);
     const row = [];
-    for (const b of cell) {
-      const t = top(b), gap = Math.max(0, t - floorWas), keep = Math.min(gap, E.p.lead * 0.5);
-      const need = floor + keep - t;
+    for (let i = 0; i < cell.length; ) {
+      // Pieces side by side on one line move together.
+      const group = [cell[i++]], t = top(group[0]);
+      while (i < cell.length && top(cell[i]) < t + Math.min(group[0].p.size, cell[i].p.size) * 0.5 && group.every((g) => cell[i].p.u0 > g.p.u1 - 1 || cell[i].p.u1 < g.p.u0 + 1)) group.push(cell[i++]);
+      const gap = Math.max(0, t - floorWas), keep = Math.min(gap, E.p.lead * 0.5), need = floor + keep - t;
       if (need <= 0.05) break;
-      row.push([b, need]); lowest = Math.max(lowest, was(b));
-      floorWas = was(b); floor = now(b) + need;
+      for (const b of group) { row.push([b, need]); lowest = Math.max(lowest, was(b)); }
+      floorWas = Math.max(...group.map(was)); floor = Math.max(...group.map(now)) + need;
     }
     for (const [b, n] of row) b.shift += n;
     if (wall < 1e9) {
@@ -931,7 +978,7 @@ function writeBlock(doc, obj, b, A, inv) {
         u += g.du * s.sx * laid.k;
       }
       const name = addResource(doc, obj, "Font", fontRef(doc, f.font, run));
-      const [x, y] = xy(p.dir, start, l.v + b.shift), [dx, dy] = p.dir, sx = s.sx * laid.k, sy = s.sy * laid.k, sk = (s.skew || 0) * laid.k;
+      const [x, y] = xy(p.dir, start, l.v + b.shift - (s.rise || 0) * laid.k), [dx, dy] = p.dir, sx = s.sx * laid.k, sy = s.sy * laid.k, sk = (s.skew || 0) * laid.k;
       const m = cat([sx * dx, sx * dy, sy * dy + sk * dx, -sy * dx + sk * dy, x, y + (b.turn || 0)], inv);
       const col = (e?.color || s.color).map((c) => num(c / 255)).join(" ");
       body += `q BT ${col} rg ${s.stroke ? `${col} RG ${num(0.03)} w 2` : "0"} Tr 0 Tc 0 Tw 100 Tz 0 Ts /${name} 1 Tf ${cm(m)} Tm ${tj}] TJ ET Q\n`;
@@ -987,6 +1034,80 @@ function snapshot(doc, index) {
   return d;
 }
 
+// Gets a page ready for the engine's own rewriting, which has two gaps: parts that borrow the page's
+// fonts and pictures lose them, and the thickness of outlined letters is forgotten.
+function prepare(doc, obj, res, seen = new Set()) {
+  if (!res.isDictionary()) return;
+  calmFonts(doc, res);
+  const X = res.get("XObject");
+  if (X.isDictionary()) X.forEach((x) => {
+    if (!x.isStream() || !x.get("Subtype").isName() || x.get("Subtype").asName() !== "Form") return;
+    const id = x.isIndirect() ? x.asIndirect() : 0;
+    if (seen.has(id)) return;
+    seen.add(id);
+    if (!x.get("Resources").isDictionary()) x.put("Resources", res);
+    prepare(doc, x, x.get("Resources"), seen);
+    const now = keepWidths(doc, x.readStream().asUint8Array(), x.get("Resources"));
+    if (now) x.writeStream(now);
+  });
+}
+// Some fonts, Cambria among them, claim letters several lines tall. Removing one letter would then also
+// take its neighbours above and below, so such a font gets a twin with sensible heights.
+function calmFonts(doc, res) {
+  const F = res.get("Font");
+  if (!F.isDictionary()) return;
+  const clone = (o) => { const n = doc.newDictionary(); o.forEach((v, k) => n.put(k, v)); return n; }, swap = [];
+  F.forEach((font, name) => {
+    if (!font.isDictionary()) return;
+    const box = font.get("FontBBox"), fm = font.get("FontMatrix");
+    if (box.isArray() && fm.isArray() && Math.abs((box.get(3).asNumber() - box.get(1).asNumber()) * fm.get(3).asNumber()) > 1.9) {
+      const f = clone(font); f.put("FontBBox", [0, 0, 0, 0]); // all zero means "not stated"
+      swap.push([name, doc.addObject(f)]); return;
+    }
+    const kids = font.get("DescendantFonts"), low = kids.isArray() ? kids.get(0) : font, D = low.get("FontDescriptor");
+    if (!D.isDictionary()) return;
+    const v = (k) => { const x = D.get(k); return x.isNumber() ? x.asNumber() : 0; };
+    if (v("Ascent") <= 1250 && v("Descent") >= -650 && v("Descent") <= 0) return;
+    const d = clone(D); d.put("Ascent", 950); d.put("Descent", -250);
+    const f = clone(font);
+    if (low === font) f.put("FontDescriptor", doc.addObject(d));
+    else { const l = clone(low); l.put("FontDescriptor", doc.addObject(d)); const a = doc.newArray(); a.push(doc.addObject(l)); f.put("DescendantFonts", a); }
+    swap.push([name, doc.addObject(f)]);
+  });
+  for (const [n, f] of swap) F.put(n, f);
+}
+function preparePage(doc, obj) {
+  const res = obj.getInheritable("Resources");
+  prepare(doc, obj, res);
+  const c = obj.get("Contents"), parts = [];
+  if (c.isArray()) c.forEach((s) => { if (s.isStream()) parts.push(s.readStream().asUint8Array()); }); else if (c.isStream()) parts.push(c.readStream().asUint8Array());
+  const all = new Uint8Array(parts.reduce((n, b) => n + b.length + 1, 0));
+  let at = 0; for (const b of parts) { all.set(b, at); at += b.length; all[at++] = 10; }
+  const now = keepWidths(doc, all, res);
+  if (now) obj.put("Contents", doc.addStream(now, {}));
+}
+// Writes "0.4 w" as a named setting, which survives the rewriting. Only for pages with outlined letters.
+function keepWidths(doc, b, res) {
+  let t = ""; for (let i = 0; i < b.length; i += 8192) t += String.fromCharCode(...b.subarray(i, i + 8192));
+  // Notes such as "read this as a tab" make the rewriting drop the letters around them, so they go.
+  const plain = t.replace(/\/ActualText\s*(?:<[0-9A-Fa-f\s]*>|\((?:\\[^]|[^\\()])*\))/g, ""), changed = plain !== t;
+  t = plain;
+  const bytes = () => Uint8Array.from(t, (x) => x.charCodeAt(0));
+  if (!/[1256]\s+Tr\b/.test(t) || !res.isDictionary()) return changed ? bytes() : null;
+  // Skips strings, comments and pictures, so only real instructions are touched.
+  const re = /%[^\r\n]*|\((?:\\[^]|[^\\()]|\((?:\\[^]|[^\\()]|\((?:\\[^]|[^\\()])*\))*\))*\)|\bBI\b[^]*?\bID\s[^]*?\sEI(?=\s|$)|<[0-9A-Fa-f\s]*>|(?<![\w./#-])(\d*\.?\d+)\s+w(?![\w*'"])/g;
+  const names = new Map();
+  t = t.replace(re, (m, v) => {
+    if (v === undefined) return m;
+    if (!names.has(v)) {
+      let E = res.get("ExtGState"); if (!E.isDictionary()) { res.put("ExtGState", doc.newDictionary()); E = res.get("ExtGState"); }
+      const n = "PdL" + ++nameSeq; E.put(n, doc.addObject({ Type: doc.newName("ExtGState"), LW: +v })); names.set(v, n);
+    }
+    return `/${names.get(v)} gs `;
+  });
+  return names.size || changed ? bytes() : null;
+}
+
 // Really replaces text: the old letters are removed from the page, then the new ones are written in place.
 // Returns links and fields that were moved, with their old places.
 function applyEdits(doc, index, edits, src) {
@@ -994,6 +1115,8 @@ function applyEdits(doc, index, edits, src) {
   const obj = doc.findPage(index);
   // Work without the page's own annotations, so removing text never touches its links or comments.
   const annots = obj.get("Annots"), moved = [];
+  for (const f of fontRefs.get(doc)?.values() || []) f.used = true;
+  preparePage(doc, obj);
   obj.delete("Annots");
   try {
     // Take away the old underlines of text that is about to be written again.
@@ -1136,7 +1259,7 @@ function eraseUnder(doc, index, it) {
     const c = [pt(T, R.get(0).asNumber(), R.get(1).asNumber()), pt(T, R.get(2).asNumber(), R.get(3).asNumber())];
     if (Math.min(c[0][0], c[1][0]) < x + w && Math.max(c[0][0], c[1][0]) > x && Math.min(c[0][1], c[1][1]) < y + h && Math.max(c[0][1], c[1][1]) > y) annots.delete(i);
   }
-  page.destroy(); page = doc.loadPage(index);
+  page.destroy(); preparePage(doc, obj); page = doc.loadPage(index);
   // Letters go when their middle is inside the box, so a letter that only touches the edge stays, as it does on screen.
   const dots = [];
   page.toStructuredText("preserve-whitespace").walk({ onChar(_c, _o, _f, _s, q) { const mx = (q[0] + q[6]) / 2, my = (q[1] + q[7]) / 2, d = 0.05; if (mx > x && mx < x + w && my > y && my < y + h) dots.push([mx - d, my - d, mx + d, my - d, mx - d, my + d, mx + d, my + d]); } });
@@ -1150,7 +1273,7 @@ function eraseUnder(doc, index, it) {
   let left = 0;
   page.toStructuredText("preserve-whitespace").walk({ onChar(c, _o, _f, _s, q) { const mx = (q[0] + q[6]) / 2, my = (q[1] + q[7]) / 2; if (c.trim() && mx > x && mx < x + w && my > y && my < y + h) left++; } });
   page.destroy();
-  if (left) throw new Error(`Some text under an erased area on page ${index + 1} could not be removed.`);
+  if (left) throw new Error(`Page ${index + 1} has text under an erased area that can't be taken out of this PDF. Delete that white box to save the rest.`);
 }
 
 function stampItems(doc, index, items) {
@@ -1211,7 +1334,27 @@ export const LEVELS = {
   max: { dpi: 96, q: 42 },
 };
 
-export function build({ pages, forms = {}, compress, targetBytes }, progress = () => {}) {
+// Some files hide damage that only shows while saving, and the repair would quietly undo every change.
+// Then each source is written out clean first and the save starts again.
+class Damaged extends Error {}
+function mend(src) {
+  const doc = openCopy(src);
+  doc.saveToBuffer("");
+  src.bytes = doc.saveToBuffer("garbage=compact,encrypt=none").asUint8Array().slice();
+  src.password = undefined;
+  src.doc = new mupdf.PDFDocument(src.bytes);
+  Object.assign(src, { work: null, orig: new Map(), applied: new Map(), lists: new Map(), filled: {} });
+}
+export function build(args, progress = () => {}) {
+  try { return assemble(args, progress); }
+  catch (e) {
+    if (!(e instanceof Damaged)) throw e;
+    progress("Repairing the file");
+    for (const id of new Set(args.pages.map((p) => p.src))) mend(sources.get(id));
+    return assemble(args, progress);
+  }
+}
+function assemble({ pages, forms = {}, compress, targetBytes }, progress) {
   if (!pages.length) throw new Error("There are no pages to save.");
   stampItems.images = new Map();
   const baseSrc = sources.get(pages[0].src);
@@ -1259,7 +1402,9 @@ export function build({ pages, forms = {}, compress, targetBytes }, progress = (
   const save = (doc, small) => doc.saveToBuffer(small
     ? "garbage=deduplicate,compress,compress-fonts,compress-images,objstms,encrypt=none"
     : "garbage=compact,compress,encrypt=none").asUint8Array().slice();
+  const whole = [out, ...[...others.values()].map((o) => o.doc)].map((d) => [d, d.wasRepaired()]);
   let bytes = save(out, !!compress);
+  if (whole.some(([d, was]) => !was && d.wasRepaired())) throw new Damaged("The file is damaged and could not be saved.");
   let level = compress ? "light" : null, images = 0;
   if (compress) {
     const steps = compress === "target" ? ["medium", "strong", "max"] : LEVELS[compress] ? [compress] : [];
