@@ -1,7 +1,7 @@
 // The real thing on real Windows: installs one version, uses it the way a person does, lets it update itself to the
-// next one from a server on this computer, then uninstalls. node check/windows.mjs <old setup> <folder of the new setup>
+// next one from a server on this computer, then uninstalls. node check/windows.mjs <old setup> <folder of the new setup> <old setup that asks GitHub>
 import { chromium } from "playwright-core"; import { execFileSync, spawn } from "child_process"; import fs from "fs"; import http from "http"; import os from "os"; import path from "path";
-const [oldSetup, newDir] = process.argv.slice(2), PORT = 8765, CDP = 9333, SHOTS = path.resolve("shots"); fs.mkdirSync(SHOTS, { recursive: true });
+const [oldSetup, newDir, realSetup] = process.argv.slice(2), PORT = 8765, CDP = 9333, SHOTS = path.resolve("shots"); fs.mkdirSync(SHOTS, { recursive: true });
 const HOME = path.join(process.env.LOCALAPPDATA, "Programs", "pdf-desk"), EXE = path.join(HOME, "PDF Desk.exe"), DOCS = fs.mkdtempSync(path.join(os.tmpdir(), "pd-"));
 const nap = (t) => new Promise((r) => setTimeout(r, t)); let bad = 0;
 const check = (n, ok, more = "") => { if (!ok) bad++; console.log((ok ? "ok    " : "FAIL  ") + n + (more === "" ? "" : "   " + more)); };
@@ -61,8 +61,12 @@ try {
   p = await start(); await nap(14000); check("a yes is not asked twice", !dlg()); for (let i = 0; i < 6 && running(); i++) { closeAll(); await nap(1500); }
   const v2 = await until(() => { const v = version(); return v !== v1 && /^\d/.test(v) && v; }, 90000); check("installs it after closing", !!v2, `${v1} -> ${version()}`); await until(() => !+ps(`@(Get-Process | Where-Object Path -like '*pdf-desk-updater*').Count`), 60000); await nap(3000);
   check("one entry in the list of programs", +ps(`@(Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' | Where-Object DisplayName -like 'PDF Desk*').Count`) === 1); check("Open with is still there", /PDF Desk\.exe" "%1"/.test(reg("Classes\\PDFDesk.pdf\\shell\\open\\command")));
-  p = await start(F); check("the new version starts and still has the unsaved work", await until(() => p.isVisible("text=Continue where you left off?"), 20000)); shot("9-updated"); await p.click("text=Discard changes"); await nap(1500);
+  p = await start(F); check("the new version starts and still has the unsaved work", await until(() => p.isVisible("text=Continue where you left off?"), 20000)); shot("9-updated", "10-github"); await p.click("text=Discard changes"); await nap(1500);
   for (let i = 0; i < 6 && running(); i++) { closeAll(); await nap(1500); }
   execFileSync(path.join(HOME, "Uninstall PDF Desk.exe"), ["/S"], { timeout: 60000 }); check("uninstalls", await until(() => !fs.existsSync(EXE), 40000)); await nap(2000); check("Open with is gone", !/PDFDesk\.pdf/.test(reg("Classes\\.pdf\\OpenWithProgids")));
+  // An old version that looks at the real releases on GitHub has to find the newest one there and fetch it.
+  fs.rmSync(path.join(process.env.APPDATA, "PDF Desk"), { recursive: true, force: true }); fs.rmSync(path.join(process.env.LOCALAPPDATA, "pdf-desk-updater"), { recursive: true, force: true });
+  execFileSync(realSetup, ["/S"], { timeout: 180000 }); await start(); check("finds the release on GitHub and asks", await until(dlg, 40000)); shot("10-github"); type("Update PDF Desk", "{ENTER}");
+  check("fetches it from GitHub", await until(() => fs.existsSync(pend), 180000), await until(() => fs.readFileSync(pend, "utf8").replace(/\s+/g, " "), 1000) || "");
 } catch (e) { bad++; console.log("FAIL  stopped:", e.message.split("\n").slice(0, 3).join(" ")); shot("stopped"); }
-check("no errors on the page", !errs.length, JSON.stringify(errs)); ps(`Stop-Process -Name 'PDF Desk' -Force -ErrorAction SilentlyContinue`); srv.close(); show("3-saved", "6-second", "7-close-question", "8b-ask", "9-updated"); console.log(bad ? `${bad} FAILED` : "ALL OK"); process.exit(bad ? 1 : 0);
+check("no errors on the page", !errs.length, JSON.stringify(errs)); ps(`Stop-Process -Name 'PDF Desk' -Force -ErrorAction SilentlyContinue`); srv.close(); show("3-saved", "6-second", "7-close-question", "8b-ask", "9-updated", "10-github"); console.log(bad ? `${bad} FAILED` : "ALL OK"); process.exit(bad ? 1 : 0);
