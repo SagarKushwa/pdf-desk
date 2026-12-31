@@ -177,7 +177,22 @@ export function rotMatrix(rot, w, h) {
   }
 }
 
-export function render({ src, index, rot = 0, edits, forms, scale, clip }) {
+export function render(args) {
+  try { return draw(args); } catch (e) {
+    if (!/malloc|memory/i.test(e.message)) throw e;
+    // A few pages need far too much memory at one size but not at a larger one: draw it larger and shrink it.
+    const k = Math.max(2, Math.ceil(3 / args.scale)), big = Math.min(k, 6);
+    const one = draw({ ...args, scale: args.scale * big, clip: args.clip && args.clip.map((v) => v * big) });
+    const width = Math.max(1, Math.round(one.width / big)), height = Math.max(1, Math.round(one.height / big)), data = new Uint8ClampedArray(width * height * 4);
+    for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) for (let c = 0; c < 4; c++) {
+      let t = 0, n = 0;
+      for (let j = y * big; j < Math.min(one.height, (y + 1) * big); j++) for (let i = x * big; i < Math.min(one.width, (x + 1) * big); i++) { t += one.data[(j * one.width + i) * 4 + c]; n++; }
+      data[(y * width + x) * 4 + c] = n ? t / n : 255;
+    }
+    return { data, width, height };
+  }
+}
+function draw({ src, index, rot = 0, edits, forms, scale, clip }) {
   const s = sources.get(src);
   const { list, b } = displayList(s, index, edits, forms);
   const w = b[2] - b[0], h = b[3] - b[1];
@@ -203,8 +218,10 @@ const near = (x, y) => Math.round(x * 8) + "," + Math.round(y * 8);
 // Glyph ids and exact matrices as drawn, so text can be rewritten in its own font.
 function readGlyphs(page) {
   const at = new Map(), byFont = new Map(), hidden = new Set();
-  const visit = (into, stroke) => (text, ...rest) => {
+  const visit = (to, stroke) => (text, ...rest) => {
     const ctm = rest.find((a) => Array.isArray(a) && a.length === 6);
+    // Fully see-through words laid over a picture of the page can be found and copied, but not edited.
+    const into = to || (rest.find((a) => typeof a === "number") === 0 ? hidden : null);
     text.walk({
       showGlyph(font, trm, gid, uni) {
         const m = cat(trm, ctm);
@@ -231,12 +248,12 @@ const fontKey = (f) => f.getName().replace(/^Type3.*/, "Type3");
 // Splits the page into short runs of text that share a font, size and colour.
 function readSegments(page) {
   const glyphs = readGlyphs(page);
-  const segs = [];
+  const segs = [], unseen = [];
   let cur = null, dir = [1, 0], join = false;
   const flush = () => {
     if (cur) {
       while (cur.chars.length && !cur.chars.at(-1).c.trim()) cur.chars.pop();
-      if (cur.chars.length && !cur.hidden) segs.push(cur);
+      if (cur.chars.length) (cur.hidden ? unseen : segs).push(cur);
     }
     cur = null;
   };
@@ -283,13 +300,13 @@ function readSegments(page) {
   // Letters all drawn on one spot, with no width, can't be seen.
   const flat = (s) => s.chars.length > 2 && s.chars.every((c) => c.adv < s.size * 0.002 && Math.abs(c.along - s.chars[0].along) < 0.01);
   for (let i = segs.length; i--; ) if (flat(segs[i])) segs.splice(i, 1);
-  segs.forEach((s, i) => {
+  [...segs, ...unseen].forEach((s, i) => {
     s.id = i;
     s.text = s.chars.map((c) => c.c).join("");
     const last = s.chars.at(-1), first = s.chars[0];
     s.width = Math.max(1, last.along + last.adv - first.along);
   });
-  return { segs, glyphs };
+  return { segs, unseen, glyphs };
 }
 
 function runsOf(p) {
@@ -308,7 +325,9 @@ export function text({ src, index, rot = 0, edits, forms, quick }) {
   const page = currentDoc(s, index, edits, forms).loadPage(index);
   const b = page.getBounds();
   const m = cat(Matrix.translate(-b[0], -b[1]), rotMatrix(rot, b[2] - b[0], b[3] - b[1]));
-  const lines = readSegments(page).segs.map((g) => {
+  // Words hidden behind a scan can still be found, selected and copied.
+  const { segs, unseen } = readSegments(page), spots = new Set(segs.map((g) => g.text + near(g.origin[0] / 16, g.origin[1] / 16)));
+  const lines = [...segs, ...unseen.filter((g) => !spots.has(g.text + near(g.origin[0] / 16, g.origin[1] / 16)))].map((g) => {
     const o = pt(m, ...g.origin), f = fallbackName(g.font);
     return { text: g.text, x: o[0], y: o[1], angle: angleOf(m, g.dir), width: g.width, size: g.sy, family: f.kind };
   });
@@ -436,6 +455,39 @@ function addResource(doc, obj, kind, ref) {
   do name = "PdW" + ++nameSeq; while (!dict.get(name).isNull());
   dict.put(name, ref);
   return name;
+}
+// True when a page's drawing stops in the middle of something, such as an unfinished list or string.
+function unfinished(b) {
+  let depth = 0, i = 0;
+  const n = b.length, white = (c) => c === undefined || c <= 32;
+  while (i < n) {
+    const c = b[i++];
+    if (c === 37) while (i < n && b[i] !== 10 && b[i] !== 13) i++; // % comment
+    else if (c === 40) { // ( string )
+      let k = 1;
+      while (i < n && k) { const d = b[i++]; if (d === 92) i++; else if (d === 40) k++; else if (d === 41) k--; }
+      if (k) return true;
+    } else if (c === 91 || (c === 60 && b[i] === 60)) { depth++; if (c === 60) i++; }
+    else if (c === 93 || (c === 62 && b[i] === 62)) { depth = Math.max(0, depth - 1); if (c === 62) i++; }
+    else if (c === 60) { while (i < n && b[i] !== 62) i++; if (i >= n) return true; i++; }
+    else if (c === 73 && b[i] === 68 && white(b[i + 1]) && white(b[i - 2])) { // picture data inside the page
+      i += 2; while (i < n && !(b[i] === 69 && b[i + 1] === 73 && white(b[i - 1]) && white(b[i + 2]))) i++;
+      if (i >= n) return true; i += 2; depth = 0;
+    }
+  }
+  return depth > 0;
+}
+// Puts such a drawing in a box of its own, so nothing added after it gets swallowed.
+function contain(doc, obj) {
+  const c = obj.get("Contents"), parts = [];
+  const take = (s) => { if (s.isStream()) parts.push(s.readStream().asUint8Array().slice(), new Uint8Array([10])); };
+  if (c.isArray()) c.forEach(take); else take(c);
+  const all = new Uint8Array(parts.reduce((n, b) => n + b.length, 0));
+  let at = 0; for (const b of parts) { all.set(b, at); at += b.length; }
+  if (!unfinished(all)) return;
+  const res = obj.getInheritable("Resources"), form = makeForm(doc, obj, all, res.isNull() ? doc.newDictionary() : res);
+  obj.put("Resources", doc.newDictionary());
+  obj.put("Contents", doc.addStream(`/${addResource(doc, obj, "XObject", form)} Do\n`, {}));
 }
 function appendContent(doc, obj, body) {
   const old = obj.get("Contents");
@@ -1213,6 +1265,7 @@ function applyEdits(doc, index, edits, src) {
         an.put("Rect", [Math.min(q[0][0], q[1][0]), Math.min(q[0][1], q[1][1]), Math.max(q[0][0], q[1][0]), Math.max(q[0][1], q[1][1])]);
       });
     }
+    contain(doc, obj);
     let body = "";
     for (const b of write) body += writeBlock(doc, obj, b, A, inv);
     appendContent(doc, obj, body);
@@ -1310,6 +1363,7 @@ function eraseUnder(doc, index, it) {
 
 function stampItems(doc, index, items) {
   const obj = doc.findPage(index);
+  contain(doc, obj);
   const page = doc.loadPage(index);
   const b = page.getBounds();
   const inv = Matrix.invert(page.getTransform());
@@ -1386,6 +1440,36 @@ export function build(args, progress = () => {}) {
     return assemble(args, progress);
   }
 }
+// Bookmarks that point round in a circle stop pages from being moved or removed.
+function dropLoopedBookmarks(doc) {
+  const root = doc.getTrailer().get("Root"), seen = new Set(), todo = [root.get("Outlines")];
+  let bad = false;
+  while (todo.length && !bad) for (let o = todo.pop(); o.isDictionary(); o = o.get("Next")) {
+    const id = o.isIndirect() ? o.asIndirect() : 0;
+    if (id && seen.has(id)) { bad = true; break; }
+    seen.add(id);
+    if (!id && seen.size > 1e5) { bad = true; break; }
+    todo.push(o.get("First"));
+  }
+  if (bad) root.delete("Outlines");
+}
+// Layers switched off in an added file stay off in the combined one.
+function mergeLayers(out, doc, map) {
+  const from = doc.getTrailer().get("Root", "OCProperties");
+  if (!from.isDictionary() || !from.get("OCGs").isArray()) return;
+  const root = out.getTrailer().get("Root"), add = map.graftObject(from), D = add.get("D");
+  const list = (o, k) => { const v = o.get(k), a = []; if (v.isArray()) v.forEach((x) => a.push(x)); return a; };
+  const key = (x) => x.asIndirect(), all = list(add, "OCGs"), base = D.isDictionary() ? D.get("BaseState") : D;
+  const on = new Set(D.isDictionary() ? list(D, "ON").map(key) : []), off = new Set(D.isDictionary() ? list(D, "OFF").map(key) : []);
+  const dark = base.isName() && base.asName() === "OFF";
+  const hidden = all.filter((x) => (dark ? !on.has(key(x)) : off.has(key(x))));
+  if (!root.get("OCProperties").isDictionary()) root.put("OCProperties", { OCGs: [], D: { ON: [], OFF: [], Order: [] } });
+  const mine = root.get("OCProperties");
+  if (!mine.get("D").isDictionary()) mine.put("D", out.newDictionary());
+  const d = mine.get("D");
+  const put = (o, k, xs) => { if (!xs.length) return; if (!o.get(k).isArray()) o.put(k, out.newArray()); const a = o.get(k); xs.forEach((x) => a.push(x)); };
+  put(mine, "OCGs", all); put(d, "OFF", hidden); put(d, "ON", all.filter((x) => !hidden.includes(x))); put(d, "Order", all);
+}
 function assemble({ pages, forms = {}, compress, targetBytes }, progress) {
   if (!pages.length) throw new Error("There are no pages to save.");
   stampItems.images = new Map();
@@ -1395,7 +1479,7 @@ function assemble({ pages, forms = {}, compress, targetBytes }, progress) {
   const editsFor = (id) => pages.filter((p) => p.src === id && hasEdits(p.edits));
   for (const p of editsFor(baseSrc.id)) applyEdits(out, p.index, p.edits, baseSrc);
   const mine = pages.filter((p) => p.src === baseSrc.id).map((p) => p.index);
-  if (mine.length !== out.countPages() || mine.some((v, i) => v !== i)) out.rearrangePages(mine);
+  if (mine.length !== out.countPages() || mine.some((v, i) => v !== i)) { dropLoopedBookmarks(out); out.rearrangePages(mine); }
 
   const others = new Map();
   pages.forEach((p, i) => {
@@ -1411,6 +1495,8 @@ function assemble({ pages, forms = {}, compress, targetBytes }, progress) {
     }
     o.map.graftPage(i, o.doc, p.index);
   });
+
+  for (const o of others.values()) mergeLayers(out, o.doc, o.map);
 
   pages.forEach((p, i) => {
     progress(`Writing page ${i + 1} of ${pages.length}`);

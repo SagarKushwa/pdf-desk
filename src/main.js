@@ -1,7 +1,7 @@
 import { zipSync } from "fflate";
 import { shapeOps, lengthText } from "./shapes.js";
 
-const VERSION = "1.8";
+const VERSION = "1.9";
 
 /* ================= engine link ================= */
 const $ = (s, r = document) => r.querySelector(s);
@@ -477,18 +477,57 @@ function hitBox(h) {
   const g = h.g, t = g.text;
   meas.font = "100px " + { serif: "Times New Roman, serif", mono: "Courier New, monospace", sans: "Arial, sans-serif" }[g.family];
   const all = meas.measureText(t).width || 1;
-  return { from: (meas.measureText(t.slice(0, h.i)).width / all) * g.width, w: (meas.measureText(t.slice(h.i, h.i + find.q.length)).width / all) * g.width, size: g.size };
+  return { from: (meas.measureText(t.slice(0, h.i)).width / all) * g.width, w: (meas.measureText(t.slice(h.i, h.i + h.n)).width / all) * g.width, size: g.size };
 }
 function drawHits(p, s) {
   find.hits.forEach((h, n) => {
     if (h.page !== p.id) return;
-    const b = hitBox(h), rad = (h.g.angle * Math.PI) / 180, c = Math.cos(rad), i = Math.sin(rad), up = b.size * 0.9;
-    s.layer.append(el("div", { class: "hit" + (n === find.at ? " on" : ""), style: { left: (h.g.x + b.from * c + i * up) * zoom + "px", top: (h.g.y + b.from * i - c * up) * zoom + "px", width: b.w * zoom + "px", height: b.size * 1.15 * zoom + "px", transform: `rotate(${h.g.angle}deg)` } }));
+    for (const part of [h, ...h.more]) {
+      const b = hitBox(part), rad = (part.g.angle * Math.PI) / 180, c = Math.cos(rad), i = Math.sin(rad), up = b.size * 0.9;
+      s.layer.append(el("div", { class: "hit" + (n === find.at ? " on" : ""), style: { left: (part.g.x + b.from * c + i * up) * zoom + "px", top: (part.g.y + b.from * i - c * up) * zoom + "px", width: b.w * zoom + "px", height: b.size * 1.15 * zoom + "px", transform: `rotate(${part.g.angle}deg)` } }));
+    }
   });
 }
+// A page's words as one string, so a phrase is found even when it runs on to the next line or changes style.
+function joined(segs) {
+  let text = "";
+  const at = []; // for each character: [segment, position], or null for a space added between pieces
+  segs.forEach((g, n) => {
+    const p = segs[n - 1];
+    if (p) {
+      const a = (p.angle * Math.PI) / 180, dx = g.x - p.x, dy = g.y - p.y, along = dx * Math.cos(a) + dy * Math.sin(a) - p.width, off = Math.abs(dy * Math.cos(a) - dx * Math.sin(a));
+      const line = off < p.size * 0.5 && Math.abs(along) < p.size * 3;
+      if (!line && /\p{L}[-\u00ad\u2010]$/u.test(text) && /^\p{Ll}/u.test(g.text)) { text = text.slice(0, -1); at.pop(); } // word split over two lines
+      else if (!(line && Math.abs(along) < p.size * 0.12) && !/\s$/.test(text) && !/^\s/.test(g.text)) { text += " "; at.push(null); }
+    }
+    for (let i = 0; i < g.text.length; i++) { const c = g.text[i].toLowerCase(); text += c.length === 1 ? c : g.text[i]; at.push([g, i]); }
+  });
+  return { text, at };
+}
+// Copied words keep their lines: pieces on one line are joined with a space, not each put on a line of its own.
+document.addEventListener("copy", (e) => {
+  const s = getSelection();
+  if (!s.rangeCount || s.isCollapsed || e.target.closest?.("input, textarea, [contenteditable]")) return;
+  const r = s.getRangeAt(0), words = [...document.querySelectorAll(".tl")].filter((w) => w.seg && r.intersectsNode(w));
+  if (!words.length) return;
+  let out = "", last = null;
+  for (const w of words) {
+    const from = r.startContainer === w.firstChild ? r.startOffset : 0, to = r.endContainer === w.firstChild ? r.endOffset : w.textContent.length;
+    const t = w.textContent.slice(from, to), g = w.seg;
+    if (!t) continue;
+    if (last) {
+      const p = last.seg, a = (p.angle * Math.PI) / 180, dx = g.x - p.x, dy = g.y - p.y;
+      const same = last.parentNode === w.parentNode && Math.abs(dy * Math.cos(a) - dx * Math.sin(a)) < p.size * 0.5, gap = dx * Math.cos(a) + dy * Math.sin(a) - p.width;
+      out += !same ? "\n" : gap > p.size * 3 ? "\t" : gap > p.size * 0.12 && !/\s$/.test(out) ? " " : "";
+    }
+    out += t; last = w;
+  }
+  if (!out) return;
+  e.clipboardData.setData("text/plain", out); e.preventDefault();
+});
 let findRun = 0;
 async function runFind(q) {
-  const me = ++findRun, note = $("#find span"), low = q.toLowerCase(), hits = [];
+  const me = ++findRun, note = $("#find span"), low = q.toLowerCase().replace(/\s+/g, " "), hits = [];
   if (!q.trim()) { find = { q: "", hits: [], at: 0 }; note.textContent = ""; return drawLayers(); }
   let anyText = false, early = false;
   find = { q, hits: [], at: 0 };
@@ -496,10 +535,14 @@ async function runFind(q) {
     if (state.pages.length > 8) note.textContent = `Page ${n + 1}...`;
     const segs = (await linesOf(p).catch(() => ({ lines: [] }))).lines;
     if (me !== findRun) return;
-    for (const g of segs) {
+    if (segs.length) {
       anyText = true;
-      const t = g.text.toLowerCase();
-      for (let i = t.indexOf(low); i >= 0; i = t.indexOf(low, i + low.length)) hits.push({ page: p.id, g, i });
+      const { text: t, at } = joined(segs);
+      for (let i = t.indexOf(low); i >= 0; i = t.indexOf(low, i + low.length)) {
+        const parts = [];
+        for (const c of at.slice(i, i + low.length)) { if (!c) continue; const l = parts.at(-1); if (l && l.g === c[0]) l.n = c[1] - l.i + 1; else parts.push({ g: c[0], i: c[1], n: 1 }); }
+        if (parts.length) hits.push({ page: p.id, ...parts[0], more: parts.slice(1) });
+      }
     }
     // Show the first match right away and keep counting.
     if (!early && n >= current && hits.length && hits.at(-1).page === p.id) { early = true; find = { q, hits, at: hits.findIndex((h) => h.page === p.id) }; showHit(); if (state.pages.length > 8) note.textContent = "Counting..."; }
@@ -565,7 +608,9 @@ function drawLayer(p, s) {
       const h = g.size * zoom, rad = (g.angle * Math.PI) / 180, up = 0.85 * h;
       meas.font = "100px sans-serif";
       const k = (g.width * zoom) / Math.max(0.01, meas.measureText(t).width * (h / 100));
-      f.append(el("span", { class: "tl", style: { left: g.x * zoom + Math.sin(rad) * up + "px", top: g.y * zoom - Math.cos(rad) * up + "px", font: `${h}px/1 sans-serif`, transform: `rotate(${g.angle}deg) scaleX(${k})` } }, t), el("br"));
+      const word = el("span", { class: "tl", style: { left: g.x * zoom + Math.sin(rad) * up + "px", top: g.y * zoom - Math.cos(rad) * up + "px", font: `${h}px/1 sans-serif`, transform: `rotate(${g.angle}deg) scaleX(${k})` } }, t);
+      word.seg = g;
+      f.append(word, el("br"));
     }
     s.layer.prepend(f);
   }).catch(() => {});
