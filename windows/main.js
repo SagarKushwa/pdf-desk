@@ -33,7 +33,8 @@ function start() {
   const may = (what) => what === "fileSystem" || what === "clipboard-sanitized-write";
   s.setPermissionRequestHandler((w, what, done) => done(may(what)));
   s.setPermissionCheckHandler((w, what) => may(what));
-  s.on("file-system-access-restricted", (e, d, done) => done("tryAgain"));
+  // Browsers refuse some folders, such as AppData. Here the person chose the file in Windows' own window, so it counts.
+  s.on("file-system-access-restricted", (e, d, done) => done(d.isDirectory ? "deny" : "allow"));
   openWindow(mine);
   if (app.isPackaged) setTimeout(() => update().catch((e) => console.warn("No update:", e.message)), 5000);
 }
