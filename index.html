@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-Biu9EO3af43+GffMyReqiCe1C/garQxCPr027qqjces=' 'sha256-PJPCOhS0bdYcPs3J927qzFmBRwrXrTRd1XXpyb1ioFU=' blob: 'wasm-unsafe-eval'; worker-src blob: 'self'; manifest-src 'self'; style-src 'unsafe-inline'; img-src data: blob: 'self'; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-Biu9EO3af43+GffMyReqiCe1C/garQxCPr027qqjces=' 'sha256-q0p+GtRBaSRtfizjgK4g3b5/V0lugSc3xUmByQKoKFM=' blob: 'wasm-unsafe-eval'; worker-src blob: 'self'; manifest-src 'self'; style-src 'unsafe-inline'; img-src data: blob: 'self'; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="description" content="Edit, sign, fill, mark up, measure, combine, compare and compress PDFs in your browser. Files stay on your computer.">
 <title>PDF Desk</title>
@@ -63,6 +63,10 @@ h1,h2,p{margin:0}
 main{flex:1;min-width:0;position:relative;display:flex;flex-direction:column}
 .tip{background:var(--note);border-bottom:1px solid var(--noteline);padding:8px 16px;display:flex;gap:12px;align-items:center;flex:none}
 .tip span{flex:1}
+.tip .ways{display:flex;flex:none;gap:2px;padding:2px;border:1px solid var(--edge);border-radius:8px;background:var(--panel)}
+.tip .ways button{display:flex;align-items:center;gap:6px;padding:5px 11px;border-radius:6px;text-decoration:none;white-space:nowrap;color:var(--ink)}
+.tip .ways button svg{width:17px;height:17px}
+.tip .ways button[aria-pressed=true]{background:var(--go);color:#fff}
 .tip button{border:0;background:none;font-weight:600;text-decoration:underline;padding:2px 4px}
 .start{flex:1;display:grid;place-items:center;padding:24px}
 .drop{background:var(--panel);border:2px dashed var(--dash);border-radius:14px;padding:56px 48px;max-width:560px;text-align:center}
@@ -336,6 +340,7 @@ body{height:100dvh}
 .sheet canvas.held{opacity:1}
 .frame{position:absolute;z-index:5;cursor:move;touch-action:none;outline:1.5px solid #0b6350;outline-offset:1px}
 .frame i{position:absolute;width:11px;height:11px;margin:-6px 0 0 -6px;background:#0b6350;border:2px solid #fff;border-radius:3px;box-sizing:border-box}
+@media (max-width:760px){.tip{flex-wrap:wrap}.tip .ways{order:-1}.tip span{order:1;flex-basis:100%}.tip>button{margin-left:auto}}
 </style>
 </head>
 <body>
@@ -401,6 +406,7 @@ body{height:100dvh}
 <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
 <symbol id="i-select" viewBox="0 0 24 24"><path d="m6 4 12 8-5.5 1.2L10 19z"/></symbol>
 <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 7V5h11v2M9.5 5v13M7.5 18h4M20 9v11M18.5 9h3M18.5 20h3"/></symbol>
+<symbol id="i-editpdf" viewBox="0 0 24 24"><path d="M12 21H5V3h9l5 5v2M14 3v5h5M8 12h5M8 16h3"/><path d="m14 21 .6-2.800 5-5 2.200 2.200-5 5z"/></symbol>
 <symbol id="i-objects" viewBox="0 0 24 24"><path d="M5 5h9v9H5zM3 3h3v3H3zM13 3h3v3h-3zM3 13h3v3H3z"/><path d="m13 13 8 3-3.500 1.500L16 21z"/></symbol>
 <symbol id="i-text" viewBox="0 0 24 24"><path d="M5 7V5h14v2M12 5v14M9.5 19h5"/></symbol>
 <symbol id="i-date" viewBox="0 0 24 24"><path d="M4 6h16v14H4zM4 10h16M8 3v5M16 3v5M9 15l2 2 4-4"/></symbol>
@@ -2425,8 +2431,7 @@ function drawTabs() {
 }
 var TOOLS = [
   ["select", "Select", "select"],
-  ["edit", "Edit text", "edit"],
-  ["objects", "Edit objects", "objects"],
+  ["edit", "Edit PDF", "editpdf"],
   ["text", "Add text", "text"],
   ["date", "Add date", "date"],
   ["sign", "Sign", "sign"],
@@ -2452,14 +2457,18 @@ async function tool(name) {
   setFold("side", false);
   if (name === "compare") return compareDialog();
   if (view !== "viewer") setView("viewer");
-  setMode(name);
+  setMode(name === "edit" ? editing : name);
 }
+var EDITS = [["edit", "Edit text"], ["objects", "Edit objects"]];
+var editing = "edit";
+var isEdit = (m) => EDITS.some(([k]) => k === m);
 var TIPS = {
   edit: "Click any text to change it. Longer text wraps, and what is below moves down.",
   text: "Click on the page where the text should start.",
-  objects: "Click a picture, drawing or block of text. Drag it to move it, or drag a corner to resize it. Press Delete to remove it."
+  objects: "Click a picture, drawing or text, then drag it. Drag a corner to resize, or press Delete to remove it."
 };
 function setMode(m) {
+  if (isEdit(m)) editing = m;
   mode = m;
   placing = null;
   stopDraw();
@@ -2478,7 +2487,12 @@ function setMode(m) {
 function tip(text, action) {
   const t = $("#tip");
   t.hidden = !text;
-  if (text) t.replaceChildren(el("span", {}, text), action || el("button", { onclick: () => setMode("select") }, "Done"));
+  const ways = isEdit(mode) && el("div", { class: "ways", role: "group", "aria-label": "What to edit" }, ...EDITS.map(([k, name]) => el("button", { id: "e-" + k, type: "button", "aria-pressed": mode === k, onclick: async () => {
+    if (mode === k || pop && !await settled()) return;
+    setMode(k);
+    $("#e-" + k)?.focus();
+  } }, icon(k), name)));
+  if (text) t.replaceChildren(...ways ? [ways] : [], el("span", {}, text), action || el("button", { onclick: () => setMode("select") }, "Done"));
 }
 var folds = { rail: false, thumbs: false, side: false, ...load("pd-folds", {}) };
 $("#rail").prepend(el("button", { class: "fold", id: "foldRail", type: "button" }));
@@ -2526,7 +2540,7 @@ function chrome() {
   for (const b of $("#rail").querySelectorAll("[id^=t-]")) {
     const id = b.id.slice(2);
     b.disabled = !has && id !== "compare";
-    const on = id === "compare" ? view === "compare" : id === "organize" ? view === "organize" : view === "viewer" && (mode === id || mode === "place" && placing?.from === id);
+    const on = id === "compare" ? view === "compare" : id === "organize" ? view === "organize" : view === "viewer" && (mode === id || id === "edit" && isEdit(mode) || mode === "place" && placing?.from === id);
     b.setAttribute("aria-pressed", on);
   }
   $("#saveBtn").disabled = !has;

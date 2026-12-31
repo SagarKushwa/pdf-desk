@@ -50,6 +50,10 @@ h1,h2,p{margin:0}
 main{flex:1;min-width:0;position:relative;display:flex;flex-direction:column}
 .tip{background:var(--note);border-bottom:1px solid var(--noteline);padding:8px 16px;display:flex;gap:12px;align-items:center;flex:none}
 .tip span{flex:1}
+.tip .ways{display:flex;flex:none;gap:2px;padding:2px;border:1px solid var(--edge);border-radius:8px;background:var(--panel)}
+.tip .ways button{display:flex;align-items:center;gap:6px;padding:5px 11px;border-radius:6px;text-decoration:none;white-space:nowrap;color:var(--ink)}
+.tip .ways button svg{width:17px;height:17px}
+.tip .ways button[aria-pressed=true]{background:var(--go);color:#fff}
 .tip button{border:0;background:none;font-weight:600;text-decoration:underline;padding:2px 4px}
 .start{flex:1;display:grid;place-items:center;padding:24px}
 .drop{background:var(--panel);border:2px dashed var(--dash);border-radius:14px;padding:56px 48px;max-width:560px;text-align:center}
@@ -323,3 +327,4 @@ body{height:100dvh}
 .sheet canvas.held{opacity:1}
 .frame{position:absolute;z-index:5;cursor:move;touch-action:none;outline:1.5px solid #0b6350;outline-offset:1px}
 .frame i{position:absolute;width:11px;height:11px;margin:-6px 0 0 -6px;background:#0b6350;border:2px solid #fff;border-radius:3px;box-sizing:border-box}
+@media (max-width:760px){.tip{flex-wrap:wrap}.tip .ways{order:-1}.tip span{order:1;flex-basis:100%}.tip>button{margin-left:auto}}

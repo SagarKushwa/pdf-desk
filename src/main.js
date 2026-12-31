@@ -455,7 +455,7 @@ function drawTabs() {
 
 /* ================= views ================= */
 const TOOLS = [
-  ["select", "Select", "select"], ["edit", "Edit text", "edit"], ["objects", "Edit objects", "objects"], ["text", "Add text", "text"], ["date", "Add date", "date"], ["sign", "Sign", "sign"], ["mark", "Mark up", "mark"], ["measure", "Measure", "measure"], null,
+  ["select", "Select", "select"], ["edit", "Edit PDF", "editpdf"], ["text", "Add text", "text"], ["date", "Add date", "date"], ["sign", "Sign", "sign"], ["mark", "Mark up", "mark"], ["measure", "Measure", "measure"], null,
   ["organize", "Pages", "pages"], ["add", "Add files", "add"], ["split", "Split", "split"], ["compress", "Compress", "compress"], ["compare", "Compare", "compare"],
 ];
 for (const t of TOOLS) $("#rail").append(t ? el("button", { id: "t-" + t[0], onclick: () => tool(t[0]) }, icon(t[2]), t[1]) : el("hr"));
@@ -469,14 +469,19 @@ async function tool(name) {
   setFold("side", false);
   if (name === "compare") return compareDialog();
   if (view !== "viewer") setView("viewer");
-  setMode(name);
+  setMode(name === "edit" ? editing : name);
 }
+// Edit PDF holds two ways of editing. It opens with the one used last.
+const EDITS = [["edit", "Edit text"], ["objects", "Edit objects"]];
+let editing = "edit";
+const isEdit = (m) => EDITS.some(([k]) => k === m);
 const TIPS = {
   edit: "Click any text to change it. Longer text wraps, and what is below moves down.",
   text: "Click on the page where the text should start.",
-  objects: "Click a picture, drawing or block of text. Drag it to move it, or drag a corner to resize it. Press Delete to remove it.",
+  objects: "Click a picture, drawing or text, then drag it. Drag a corner to resize, or press Delete to remove it.",
 };
 function setMode(m) {
+  if (isEdit(m)) editing = m;
   mode = m; placing = null; stopDraw(); $(".ghost")?.remove(); document.body.classList.remove("placing");
   document.body.classList.toggle("addtext", m === "text"); document.body.classList.toggle("objects", m === "objects");
   if (m !== "select") selItem = null;
@@ -488,7 +493,11 @@ function setMode(m) {
 }
 function tip(text, action) {
   const t = $("#tip"); t.hidden = !text;
-  if (text) t.replaceChildren(el("span", {}, text), action || el("button", { onclick: () => setMode("select") }, "Done"));
+  const ways = isEdit(mode) && el("div", { class: "ways", role: "group", "aria-label": "What to edit" }, ...EDITS.map(([k, name]) => el("button", { id: "e-" + k, type: "button", "aria-pressed": mode === k, onclick: async () => {
+    if (mode === k || (pop && !(await settled()))) return;
+    setMode(k); $("#e-" + k)?.focus();
+  } }, icon(k), name)));
+  if (text) t.replaceChildren(...(ways ? [ways] : []), el("span", {}, text), action || el("button", { onclick: () => setMode("select") }, "Done"));
 }
 /* ---------- side bars that fold away ---------- */
 // The tool bar shrinks to its pictures and the page list to a strip; both are kept for next time. The panel on the right opens again with the next tool.
@@ -520,7 +529,7 @@ function chrome() {
   for (const b of $("#rail").querySelectorAll("[id^=t-]")) {
     const id = b.id.slice(2);
     b.disabled = !has && id !== "compare";
-    const on = id === "compare" ? view === "compare" : id === "organize" ? view === "organize" : view === "viewer" && (mode === id || (mode === "place" && placing?.from === id));
+    const on = id === "compare" ? view === "compare" : id === "organize" ? view === "organize" : view === "viewer" && (mode === id || (id === "edit" && isEdit(mode)) || (mode === "place" && placing?.from === id));
     b.setAttribute("aria-pressed", on);
   }
   $("#saveBtn").disabled = !has; $("#findBtn").hidden = $("#printBtn").hidden = !has; $("#histBtns").hidden = $("#zoomBtns").hidden = !has;
