@@ -1,6 +1,7 @@
 // PDF engine: everything that touches the PDF itself. Runs in a worker (or in node for tests).
 import * as mupdf from "mupdf";
 import { shapeOps } from "./shapes.js";
+import * as O from "./objects.js";
 const { Matrix, ColorSpace } = mupdf;
 
 // Looking inside something that isn't there gives "not there" again, instead of an error. Damaged files are full of this.
@@ -22,6 +23,18 @@ function openCopy(src) {
   const doc = new mupdf.PDFDocument(src.bytes);
   if (doc.needsPassword()) doc.authenticatePassword(src.password || "");
   if (src.flat) flatten(doc);
+  return numberNotes(doc);
+}
+// The engine draws comments that bring no picture of their own, and keeps that drawing under a number that is free at the
+// moment. A comment written right into the page's list holds on to that number after something else got it, and then shows
+// the wrong thing or nothing. With a number of its own that can't happen.
+function numberNotes(doc) {
+  try {
+    for (let i = 0, n = Math.min(doc.countPages(), 5000); i < n; i++) {
+      const A = doc.findPage(i).get("Annots"); if (!A.isArray()) continue;
+      for (let k = 0, m = A.length; k < m; k++) { const a = A.get(k); if (!a.isIndirect() && a.isDictionary() && a.get("AP").isNull()) A.put(k, doc.addObject(a)); }
+    }
+  } catch (e) { console.warn(e); } // a damaged list of pages is dealt with where it matters
   return doc;
 }
 // Writes the list of pages out afresh, for files whose own list is damaged, runs in circles or states a wrong number.
@@ -38,7 +51,7 @@ function flatten(doc) {
     if (!list.isArray()) {
       // A page listed twice needs two separate entries, or editing one would change the other.
       const used = id && kids.some((k) => k.from === id), page = used || !id ? doc.newDictionary() : o;
-      if (page !== o) o.resolve().forEach((v, k) => page.put(k, v));
+      if (page !== o) o.forEach((v, k) => page.put(k, v));
       for (const k of KEEP) if (now[k]) page.put(k, now[k]);
       page.put("Type", doc.newName("Page"));
       kids.push({ from: id, ref: page === o ? o : doc.addObject(page) });
@@ -106,6 +119,7 @@ export function open({ name, bytes, password, id }) {
     locked = true;
     if (!password || !doc.authenticatePassword(password)) throw new NeedPassword(password ? "wrong" : "needed");
   }
+  numberNotes(doc);
   const list = () => {
     const n = doc.countPages(), pages = [];
     if (!n) throw new Error("This PDF has no pages.");
@@ -202,6 +216,24 @@ function tame(res, seen = new Set(), path = []) {
     for (const k of loops) X.delete(k);
   }
 }
+// Changes come in layers: "~" holds what was done before, and the rest is done on top of that. A layer changes either words
+// (by paragraph number) or objects ("#"), because each of them numbers things as they are on the page below it.
+function split(edits) {
+  if (edits["#"]) return { own: {}, ops: edits["#"], base: hasEdits(edits["~"]) ? edits["~"] : null };
+  const { "~": base, ...own } = edits;
+  return { own, base: hasEdits(base) ? base : null };
+}
+// Reads the page below a layer beforehand, while it still looks like that.
+function analyseFor(src, index, edits) { const { own, base } = split(edits); if (edits["#"]) thingsOf(src, index, base); else if (hasEdits(own)) analyse(src, index, base); }
+function applyTop(doc, index, edits, src, o) {
+  const moved = edits["#"] ? applyObjects(doc, index, edits, src) : applyEdits(doc, index, edits, src);
+  if (o) o.moved = [...(o.moved || []), ...moved];
+}
+function applyAll(doc, index, edits, src, o) {
+  const { own, base } = split(edits);
+  if (base) applyAll(doc, index, base, src, o);
+  if (edits["#"] || hasEdits(own)) applyTop(doc, index, edits, src, o);
+}
 function pageDoc(src, index, edits, forms) {
   const key = hasEdits(edits) ? JSON.stringify(edits) : "", filled = hasEdits(forms);
   if (!key && !filled) return src.doc;
@@ -212,13 +244,18 @@ function pageDoc(src, index, edits, forms) {
   if ((src.applied.get(index) || "") !== key) {
     const obj = src.work.findPage(index);
     if (!src.orig.has(index)) src.orig.set(index, { c: obj.get("Contents"), r: obj.getInheritable("Resources") });
-    const o = src.orig.get(index);
+    const o = src.orig.get(index), { own, base } = split(edits || {});
+    if (key && base) { pageDoc(src, index, base, forms); analyseFor(src, index, edits); }
+    if (!key || !base || (src.applied.get(index) || "") !== JSON.stringify(base)) {
+      src.applied.delete(index);
+      for (const [an, r, k = "Rect"] of (o.moved || []).reverse()) an.put(k, r);
+      o.moved = null;
+      obj.put("Contents", o.c);
+      obj.put("Resources", o.r);
+      if (base) applyAll(src.work, index, base, src, o);
+    }
     src.applied.delete(index);
-    for (const [an, r] of o.moved || []) an.put("Rect", r);
-    o.moved = null;
-    obj.put("Contents", o.c);
-    obj.put("Resources", o.r);
-    if (key) { o.moved = applyEdits(src.work, index, edits, src); src.applied.set(index, key); }
+    if (key) { if (hasEdits(own) || edits["#"]) applyTop(src.work, index, edits, src, o); src.applied.set(index, key); }
   }
   return src.work;
 }
@@ -755,11 +792,13 @@ function rulesFor(g, d) {
 // A border under a line of text, as opposed to the text's own underline.
 const isBorder = (r, v, z, u0, u1) => r.v > v + z * 0.32 || (r.v > v + z * 0.05 && r.a < u0 - 0.4 && r.b > u1 + 0.4);
 
-function analyse(src, index) {
+const below = (index, base) => (base ? index + "|" + JSON.stringify(base) : index);
+function analyse(src, index, base) {
   src.flow ||= new Map();
-  let A = src.flow.get(index);
+  const key = below(index, base);
+  let A = src.flow.get(key);
   if (A) return A;
-  const page = currentDoc(src, index).loadPage(index);
+  const page = currentDoc(src, index, base, base ? src.filled : undefined).loadPage(index);
   const { segs, glyphs } = readSegments(page);
   const graphics = readGraphics(page);
   const b = page.getBounds();
@@ -860,7 +899,7 @@ function analyse(src, index) {
   out.forEach((p) => column(p, out, ruleOf(p.dir)));
   A = { segs, glyphs, graphics, paras: out, b, ruleOf, inv: Matrix.invert(page.getTransform()) };
   page.destroy();
-  src.flow.set(index, A);
+  src.flow.set(key, A);
   if (src.flow.size > 8) src.flow.delete(src.flow.keys().next().value);
   return A;
 }
@@ -1105,7 +1144,9 @@ function keepParagraph(p, A, notes) {
 
 // Works out the whole page after all edits: what to remove, what to write where, and what must make room.
 function layoutPage(src, index, edits, noRoom) {
-  const A = analyse(src, index);
+  const over = split(edits);
+  const A = analyse(src, index, edits["#"] ? edits : over.base);
+  edits = over.own;
   const notes = { swapped: false, full: false };
   const blocks = A.paras.map((p) => {
     const e = edits[p.id];
@@ -1487,6 +1528,144 @@ export function checkText({ text }) {
   return true;
 }
 
+/* ---------- moving, resizing and deleting what is on the page ---------- */
+function thingsOf(src, index, base) {
+  src.things ||= new Map();
+  const key = below(index, base);
+  let R = src.things.get(key);
+  if (R) return R;
+  const doc = currentDoc(src, index, base, base ? src.filled : undefined), obj = doc.findPage(index);
+  if (unfinished(O.contents(obj))) throw new Error("This page is damaged, so its parts can't be picked one by one.");
+  const page = doc.loadPage(index), b = page.getBounds(), P = page.getTransform(); page.destroy();
+  const far = O.measure(doc, index, obj), w = O.walk(doc, obj, { way: "list", far, P });
+  const D = cat(P, Matrix.translate(-b[0], -b[1])), view = [0, 0, b[2] - b[0], b[3] - b[1]];
+  for (const t of w.things) { t.ctm &&= cat(t.ctm, D); t.seen = O.cut(O.span(D, t.seen[2] >= t.seen[0] && t.seen[3] >= t.seen[1] ? t.seen : [0, 0, -1, -1]), view); if (!(t.box[2] >= t.box[0] && t.box[3] >= t.box[1])) t.seen = [0, 0, -1, -1]; }
+  for (const f of w.forms) if (f?.box) f.box = O.span(D, f.box);
+  // Which paragraph a letter belongs to, so a click on a word takes the whole block of text.
+  const para = new Map(), A = analyse(src, index, base);
+  for (const p of A.paras) for (const c of p.chars) if (c.at) para.set(c.at, p.id);
+  // A white sheet with nothing under it can't be seen, so it can't be picked either. White over something else can: it hides that.
+  const seenYet = (t) => t.seen[2] >= t.seen[0] && !t.hidden && !t.lost, hits = (a, b) => a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+  for (let i = 0; i < w.things.length; i++) { const t = w.things[i]; if (!t.white || !seenYet(t)) continue; let on = i > 20000; for (let k = i - 1; k >= 0 && !on; k--) on = seenYet(w.things[k]) && hits(w.things[k].seen, t.seen); if (!on) t.hidden = true; }
+  // Comments and stamps lie on top of the page, each a thing of its own. Links and form fields can't be picked.
+  const own = w.things.length, A2 = obj.get("Annots");
+  if (A2.isArray()) for (let i = 0; i < A2.length; i++) {
+    const an = A2.get(i), q = an.isDictionary() ? numbersOf(an.get("Rect")) : null, sub = q && an.get("Subtype").isName() ? an.get("Subtype").asName() : "", F = q && an.get("F").isNumber() ? an.get("F").asNumber() : 0;
+    const box = q && q.length === 4 ? O.span(D, q) : [0, 0, -1, -1];
+    w.things.push({ id: own + i, kind: "note", box, seen: O.cut(box, view), hidden: !sub || /^(Link|Widget|Popup|TrapNet|PrinterMark)$/.test(sub) || (F & 0x62) !== 0, link: sub === "Link" });
+  }
+  R = { own, things: w.things, forms: w.forms, far, P, D, view, of: O.group(w.things, w.forms, view, (o) => para.get(near(o[0], o[1]))), sums: new Map() };
+  R.sets = new Map(); R.of.forEach((g, i) => { if (!R.sets.has(g)) R.sets.set(g, []); R.sets.get(g).push(i); });
+  src.things.set(key, R);
+  if (src.things.size > 4) src.things.delete(src.things.keys().next().value);
+  return R;
+}
+function applyObjects(doc, index, edits, src) {
+  const { ops, base } = split(edits), R = thingsOf(src, index, base), acts = O.sum(ops, R.things.length), obj = doc.findPage(index);
+  if (!acts.size) return [];
+  const count = new Uint32Array(R.things.length + 1); // changed things up to each number
+  for (let i = 0; i < R.things.length; i++) count[i + 1] = count[i] + (acts.has(i) ? 1 : 0);
+  const back = O.inv(R.D), user = new Map(), what = (n) => { const a = acts.get(n); if (!a || a === "gone") return a; const k = a.join(); if (!user.has(k)) user.set(k, cat(cat(R.D, a), back)); return user.get(k); };
+  const moved = moveNotes(doc, obj, R, acts, (a) => cat(cat(R.D, a), back));
+  if (!count[R.own]) return moved;
+  const w = O.walk(doc, obj, { way: "write", far: R.far, P: R.P, what, parts: R.forms.map((f) => ({ ...f, open: count[f.to] > count[f.from] })) });
+  // A deleted picture leaves the file too, not only the page.
+  const X = w.res.get("XObject");
+  if (X.isDictionary()) { const idle = []; X.forEach((_x, k) => { if (!w.used.has(k)) idle.push(k); }); for (const k of idle) X.delete(k); }
+  obj.put("Resources", w.res); obj.put("Contents", doc.addStream(O.join(w.out), {})); obj.delete("Thumb");
+  return moved;
+}
+const numbersOf = (a) => { if (!a.isArray()) return null; const v = []; for (let i = 0; i < a.length; i++) { const x = a.get(i); if (!x.isNumber()) return null; v.push(x.asNumber()); } return v; };
+// Comments go by their own places. A link goes with what it lies on, such as a logo that opens a website.
+function moveNotes(doc, obj, R, acts, user) {
+  const A = obj.get("Annots"), moved = [], gone = new Set(), n = R.things.length - R.own;
+  if (!n || !A.isArray()) return moved;
+  const size = (b) => (b[2] - b[0]) * (b[3] - b[1]), inside = (b, q) => (b[0] + b[2]) / 2 >= q[0] && (b[0] + b[2]) / 2 <= q[2] && (b[1] + b[3]) / 2 >= q[1] && (b[1] + b[3]) / 2 <= q[3];
+  const under = (t) => {
+    let on = []; for (let i = 0; i < R.own; i++) if (pickable(R.things[i]) && size(R.things[i].seen) < size(t.box) * 4 + 100 && inside(R.things[i].seen, t.box)) on.push(i);
+    if (!on.length) { let best = -1; for (let i = 0; i < R.own; i++) if (pickable(R.things[i]) && inside(t.box, R.things[i].seen) && size(R.things[i].seen) < size(t.box) * 12 && (best < 0 || size(R.things[i].seen) < size(R.things[best].seen))) best = i; if (best >= 0) on = [best]; }
+    const a = on.length ? acts.get(on[0]) : undefined;
+    return a && on.every((i) => String(acts.get(i)) === String(a)) ? a : undefined;
+  };
+  for (let i = 0; i < n; i++) {
+    const t = R.things[R.own + i], a = t.link ? under(t) : acts.get(R.own + i); if (!a) continue;
+    if (a === "gone") { gone.add(i); continue; }
+    const an = A.get(i), m = user(a);
+    for (const k of ["Rect", "QuadPoints", "Vertices", "L", "CL", "InkList"]) {
+      const old = an.get(k); if (!old.isArray()) continue;
+      const list = (from) => { const v = numbersOf(from), to = doc.newArray(); if (!v) return null; for (let j = 0; j + 1 < v.length; j += 2) for (const c of O.pt(m, v[j], v[j + 1])) to.push(c); return to; };
+      let to;
+      if (k === "Rect") { const v = numbersOf(old); if (!v || v.length < 4) continue; to = doc.newArray(); for (const c of O.span(m, v)) to.push(c); }
+      else if (k === "InkList") { to = doc.newArray(); let fine = true; old.forEach((x) => { const y = list(x); if (y) to.push(y); else fine = false; }); if (!fine) continue; }
+      else to = list(old);
+      if (to) { moved.push([an, old, k]); an.put(k, to); }
+    }
+  }
+  if (gone.size) { const to = doc.newArray(); for (let i = 0; i < n; i++) if (!gone.has(i)) to.push(A.get(i)); moved.push([obj, A, "Annots"]); obj.put("Annots", to); }
+  return moved;
+}
+// The state of the objects on a page for the screen: rot turns it all like the page is shown.
+function objectsNow({ src, index, rot = 0, edits = {}, forms }) {
+  const s = sources.get(src), { ops, base } = edits["#"] ? split(edits) : { ops: [], base: hasEdits(edits) ? edits : null };
+  if (forms && hasEdits(forms)) currentDoc(s, index, edits, forms);
+  const R = thingsOf(s, index, base), V = rotMatrix(rot, R.view[2], R.view[3]);
+  return { s, R, V, acts: O.sum(ops, R.things.length) };
+}
+const pickable = (t, act) => !t.hidden && !t.lost && act !== "gone" && t.seen[2] >= t.seen[0] && t.seen[3] >= t.seen[1];
+function outline({ R, V, acts }, ids) {
+  let box = null; const kinds = new Set();
+  for (const i of ids) {
+    const t = R.things[i], a = acts.get(i); if (!pickable(t, a)) continue;
+    const q = O.span(a ? cat(a, V) : V, t.seen); kinds.add(t.kind);
+    box = box ? [Math.min(box[0], q[0]), Math.min(box[1], q[1]), Math.max(box[2], q[2]), Math.max(box[3], q[3])] : q;
+  }
+  return box && { r: O.pack(ids), box, kind: kinds.size > 1 ? "mixed" : [...kinds][0], note: kinds.has("note"), n: ids.length, turn: V };
+}
+const whole = (N, i) => N.R.sets.get(N.R.of[i]).filter((k) => pickable(N.R.things[k], N.acts.get(k)));
+export const objects = (args) => steady(args.src, () => {
+  const N = objectsNow(args), list = [];
+  for (const [g, ids] of N.R.sets) { if (list.length >= 3000) break; const o = outline(N, ids.filter((i) => pickable(N.R.things[i], N.acts.get(i)))); if (o && !(/path|shade/.test(o.kind) && (o.box[2] - o.box[0]) * (o.box[3] - o.box[1]) > N.R.view[2] * N.R.view[3] * 0.9)) list.push(o.box); }
+  return { list, n: N.R.things.length };
+});
+// What is at a point. deep: only that one part, not everything it belongs to.
+export const pick = (args) => steady(args.src, () => {
+  const N = objectsNow(args), { R, V, acts } = N, p = O.pt(O.inv(V), args.x, args.y), all = R.view[2] * R.view[3];
+  let best = null, far = args.tol;
+  for (let i = R.things.length - 1; i >= 0; i--) {
+    const t = R.things[i], a = acts.get(i); if (!pickable(t, a)) continue;
+    const q = a ? O.pt(O.inv(a), ...p) : p, k = a ? Math.sqrt(Math.abs(a[0] * a[3] - a[1] * a[2])) || 1 : 1, tol = args.tol / k, b = t.seen;
+    if (q[0] < b[0] - tol || q[0] > b[2] + tol || q[1] < b[1] - tol || q[1] > b[3] + tol) continue;
+    const inside = q[0] >= b[0] && q[0] <= b[2] && q[1] >= b[1] && q[1] <= b[3];
+    // The coloured sheet behind a page is not a thing to grab.
+    if ((t.kind === "path" || t.kind === "shade") && (b[2] - b[0]) * (b[3] - b[1]) > all * 0.9) continue;
+    const d = t.kind === "path" ? O.reach({ ...t, half: t.half * Math.sqrt(Math.abs(R.D[0] * R.D[3] - R.D[1] * R.D[2])) }, ...q) * k : inside ? 0 : Infinity;
+    if (d < 0.01) { best = i; break; }
+    if (d < far) { far = d; best = i; }
+  }
+  if (best === null) return null;
+  return outline(N, args.deep ? [best] : whole(N, best));
+});
+export const pickIn = (args) => steady(args.src, () => {
+  const N = objectsNow(args), r = args.box, ids = [];
+  N.R.things.forEach((t, i) => { const a = N.acts.get(i); if (!pickable(t, a)) return; const q = O.span(a ? cat(a, N.V) : N.V, t.seen); if (q[0] >= r[0] && q[1] >= r[1] && q[2] <= r[2] && q[3] <= r[3]) ids.push(i); });
+  return ids.length ? outline(N, ids) : null;
+});
+// A picture of only the chosen things, on see-through ground, to carry under the pointer.
+export const lift = (args) => steady(args.src, () => {
+  const { s, R, V } = objectsNow(args), keep = new Set(), rest = []; O.each(args.r, (i) => keep.add(i));
+  for (let i = 0; i < R.things.length; i++) if (!keep.has(i)) rest.push(i);
+  const { ops, base } = args.edits["#"] ? split(args.edits) : { ops: [], base: hasEdits(args.edits) ? args.edits : null };
+  const edits = { ...(base ? { "~": base } : {}), "#": rest.length ? [...ops, { r: O.pack(rest), m: 0 }] : ops };
+  const page = currentDoc(s, args.index, edits["#"].length ? edits : base, args.forms).loadPage(args.index), b = page.getBounds();
+  const pix = new mupdf.Pixmap(ColorSpace.DeviceRGB, args.clip.map(Math.round), true); pix.clear();
+  const dev = new mupdf.DrawDevice(cat(cat(Matrix.translate(-b[0], -b[1]), V), Matrix.scale(args.scale, args.scale)), pix);
+  page.runPageContents(dev, Matrix.identity); page.runPageAnnots(dev, Matrix.identity); dev.close(); dev.destroy(); page.destroy();
+  const width = pix.getWidth(), height = pix.getHeight(), data = new Uint8ClampedArray(pix.getPixels()).slice(); pix.destroy();
+  for (let i = 0; i < data.length; i += 4) { const a = data[i + 3]; if (a && a < 255) for (let c = 0; c < 3; c++) data[i + c] = (data[i + c] * 255) / a; }
+  return { data, width, height };
+});
+export const boxOf = (args) => steady(args.src, () => { const N = objectsNow(args), ids = []; O.each(args.r, (i) => { if (i < N.R.things.length && pickable(N.R.things[i], N.acts.get(i))) ids.push(i); }); return ids.length ? outline(N, ids) : null; });
+
 /* ---------- placed items: signatures, dates, added text ---------- */
 
 // Fields and comments are always painted above the page. Where something was placed on top of one,
@@ -1675,7 +1854,7 @@ function forgetWords(doc, list) {
     if (K.isArray()) K.forEach((k) => { if (!k.isIndirect()) clean(k, depth + 1); }); else if (!K.isIndirect()) clean(K, depth + 1);
   };
   for (let i = 1, n = doc.countObjects(); i < n; i++) try {
-    const o = doc.newIndirect(i), r = o.resolve();
+    const r = doc.newIndirect(i); // not .resolve(): after that, pictures can go missing when the file is written
     if (r.isDictionary() && !r.isStream() && r.get("S").isName() && !r.get("P").isNull() && r.get("Subtype").isNull()) clean(r, 0);
   } catch { /* a free or broken place in the file */ }
 }
@@ -1718,7 +1897,7 @@ function assemble({ pages, forms = {}, compress, targetBytes, fresh }, progress)
   const out = fresh ? new mupdf.PDFDocument() : openCopy(baseSrc);
   if (hasEdits(forms[baseSrc.id])) fillForm(out, baseSrc, forms[baseSrc.id]);
   const editsFor = (id) => pages.filter((p) => p.src === id && hasEdits(p.edits));
-  for (const p of editsFor(baseSrc.id)) applyEdits(out, p.index, p.edits, baseSrc);
+  for (const p of editsFor(baseSrc.id)) applyAll(out, p.index, p.edits, baseSrc);
   const mine = pages.filter((p) => p.src === baseSrc.id).map((p) => p.index);
   if (!fresh) if (mine.length !== out.countPages() || mine.some((v, i) => v !== i)) { dropLoopedBookmarks(out); out.rearrangePages(mine); }
 
@@ -1730,7 +1909,7 @@ function assemble({ pages, forms = {}, compress, targetBytes, fresh }, progress)
       const src = sources.get(p.src);
       const doc = openCopy(src);
       if (hasEdits(forms[p.src])) fillForm(doc, src, forms[p.src]);
-      for (const q of editsFor(p.src)) applyEdits(doc, q.index, q.edits, src);
+      for (const q of editsFor(p.src)) applyAll(doc, q.index, q.edits, src);
       try { doc.bake(true, true); } catch (e) { if (!fresh) throw e; } // keep filled fields and comments visible once merged
       others.set(p.src, (o = { doc, map: out.newGraftMap() }));
     }
