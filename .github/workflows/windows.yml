@@ -28,14 +28,16 @@ jobs:
       - run: npm ci && (cd .. && npm ci) && node page.mjs
       - name: Installer
         run: npx electron-builder --win nsis --x64 --publish never
-      - name: Two test installers that update from this computer
+      - name: Test installers (two update from this computer, one from GitHub)
         run: |
           for n in 1 2; do
             node check/testbuild.mjs 0.0.$n dist-test$n
             npx electron-builder --win nsis --x64 --publish never --config check/testbuild.json
           done
+          node check/testbuild.mjs 0.0.3 dist-test3 github
+          npx electron-builder --win nsis --x64 --publish never --config check/testbuild.json
       - name: Test on Windows
-        run: node check/windows.mjs "dist-test1/PDF-Desk-Setup-0.0.1.exe" dist-test2 2>&1 | tee shots.txt; exit ${PIPESTATUS[0]}
+        run: node check/windows.mjs "dist-test1/PDF-Desk-Setup-0.0.1.exe" dist-test2 "dist-test3/PDF-Desk-Setup-0.0.3.exe" 2>&1 | tee shots.txt; exit ${PIPESTATUS[0]}
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: pictures, path: "windows/shots*" }
