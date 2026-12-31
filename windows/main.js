@@ -1,0 +1,123 @@
+// PDF Desk as a Windows program: its own window around the same page the website uses.
+const { app, BrowserWindow, Menu, dialog, ipcMain, protocol, screen, session, shell } = require("electron");
+const fs = require("fs"), path = require("path");
+
+const HOME = "app://pdf-desk/", SOURCE = "https://github.com/SagarKushwa/pdf-desk";
+// A fixed address of its own, so signatures and unsaved work are found again after an update.
+protocol.registerSchemesAsPrivileged([{ scheme: "app", privileges: { standard: true, secure: true } }]);
+// Only the address of the updates is ever found. Everything else, such as Chromium's own errands, leads nowhere.
+const UPDATE_HOSTS = require("./package.json").updateHosts;
+app.commandLine.appendSwitch("host-rules", ["MAP * ~NOTFOUND", ...UPDATE_HOSTS.map((h) => "EXCLUDE " + h)].join(","));
+app.commandLine.appendSwitch("no-proxy-server");
+app.setAppUserModelId("io.github.sagarkushwa.pdfdesk");
+
+const filesIn = (args) => args.filter((a) => !a.startsWith("-")).map((a) => path.resolve(a)).filter((f) => { try { return fs.statSync(f).isFile(); } catch { return false; } });
+const mine = filesIn(process.argv.slice(app.isPackaged ? 1 : 2));
+// One program, many windows: opening another PDF hands it to the program already running.
+if (!app.requestSingleInstanceLock({ files: mine })) app.exit(0);
+else {
+  app.on("second-instance", (e, argv, cwd, data) => app.whenReady().then(() => openWindow(data?.files || [])));
+  app.on("window-all-closed", () => app.quit());
+  app.whenReady().then(start);
+}
+
+function start() {
+  Menu.setApplicationMenu(null);
+  const page = fs.readFileSync(path.join(__dirname, "app", "index.html"));
+  protocol.handle("app", (q) => (q.url.split(/[?#]/)[0] === HOME ? new Response(page, { headers: { "content-type": "text/html; charset=utf-8" } }) : new Response("", { status: 404 })));
+  const s = session.defaultSession;
+  // Nothing the page or a PDF asks for reaches a server. The update check below has a session of its own.
+  s.webRequest.onBeforeRequest((d, done) => done({ cancel: !/^(app|blob|data|chrome|chrome-extension|devtools):/.test(d.url) }));
+  s.setSpellCheckerEnabled(false); // it would fetch word lists from a server
+  if (process.platform !== "darwin") s.setSpellCheckerLanguages([]);
+  const may = (what) => what === "fileSystem" || what === "clipboard-sanitized-write";
+  s.setPermissionRequestHandler((w, what, done) => done(may(what)));
+  s.setPermissionCheckHandler((w, what) => may(what));
+  s.on("file-system-access-restricted", (e, d, done) => done("tryAgain"));
+  openWindow(mine);
+  if (app.isPackaged) setTimeout(update, 5000);
+}
+
+/* ---------- updates ---------- */
+// Looks for a newer installer once per start, fetches it quietly and runs it after the last window is closed.
+// It sends nothing about the person or their PDFs. Without internet it simply tries again at the next start.
+function update() {
+  try {
+    const { autoUpdater } = require("electron-updater");
+    autoUpdater.logger = null;
+    autoUpdater.autoDownload = autoUpdater.autoInstallOnAppQuit = true;
+    autoUpdater.allowDowngrade = autoUpdater.allowPrerelease = false;
+    autoUpdater.on("error", (e) => console.warn("No update:", e?.message));
+    autoUpdater.checkForUpdates().then((r) => r?.downloadPromise).catch(() => {}); // told by "error" already
+  } catch (e) { console.warn("No update:", e.message); }
+}
+
+/* ---------- windows ---------- */
+const waiting = new Map(); // window id -> the PDFs it was opened with
+const placeFile = () => path.join(app.getPath("userData"), "window.json");
+function lastPlace() {
+  try {
+    const p = JSON.parse(fs.readFileSync(placeFile(), "utf8")), a = screen.getDisplayMatching(p).workArea;
+    const width = Math.min(Math.max(p.width, 480), a.width), height = Math.min(Math.max(p.height, 400), a.height);
+    // Each further window sits a little lower, so it does not hide the one before.
+    const step = 28 * (BrowserWindow.getAllWindows().length % 6), fit = (v, lo, room) => Math.round(Math.min(Math.max(v, lo), lo + room));
+    return { x: fit(p.x + step, a.x, a.width - width), y: fit(p.y + step, a.y, a.height - height), width: Math.round(width), height: Math.round(height), max: !!p.max };
+  } catch { return { width: 1360, height: 860, max: true }; }
+}
+function openWindow(files) {
+  const { max, ...place } = lastPlace();
+  const w = new BrowserWindow({ ...place, minWidth: 480, minHeight: 400, show: false, title: "PDF Desk", backgroundColor: "#dde4e4",
+    webPreferences: { preload: path.join(__dirname, "preload.js"), sandbox: true, contextIsolation: true, nodeIntegration: false, spellcheck: false, devTools: !app.isPackaged } });
+  const id = w.webContents.id;
+  waiting.set(id, files);
+  if (max) w.maximize();
+  w.once("ready-to-show", () => { w.show(); w.focus(); });
+  w.on("close", () => { try { fs.writeFileSync(placeFile(), JSON.stringify({ ...w.getNormalBounds(), max: w.isMaximized() })); } catch {} });
+  w.on("closed", () => waiting.delete(id));
+  w.webContents.on("will-prevent-unload", (e) => {
+    const go = dialog.showMessageBoxSync(w, { type: "warning", title: "PDF Desk", message: "Close without saving?", detail: "You have changes that haven't been saved.", buttons: ["Keep working", "Close without saving"], defaultId: 0, cancelId: 0, noLink: true });
+    if (go === 1) e.preventDefault();
+  });
+  w.webContents.on("render-process-gone", (e, d) => {
+    if (d.reason === "clean-exit" || w.isDestroyed()) return;
+    const again = dialog.showMessageBoxSync(w, { type: "error", title: "PDF Desk", message: "PDF Desk stopped working", detail: "Your files on the disk are safe. Start again, and it offers to bring back work that wasn't saved.", buttons: ["Start again", "Close"], defaultId: 0, cancelId: 1, noLink: true });
+    if (again === 0) w.webContents.reload(); else w.destroy();
+  });
+  w.loadURL(HOME);
+  return w;
+}
+ipcMain.handle("opened-with", async (e) => {
+  if (e.senderFrame?.origin !== "app://pdf-desk" || e.senderFrame.parent) return [];
+  const files = waiting.get(e.sender.id) || [];
+  waiting.delete(e.sender.id); // given once, so starting again after a crash does not open them on top
+  return Promise.all(files.map(async (f) => {
+    try { const [bytes, st] = await Promise.all([fs.promises.readFile(f), fs.promises.stat(f)]); app.addRecentDocument(f); return { name: path.basename(f), bytes, time: st.mtimeMs }; }
+    catch (x) { console.warn(x); return { name: path.basename(f) }; }
+  }));
+});
+
+app.on("web-contents-created", (e, c) => {
+  // Only the print window goes anywhere, and only to the finished PDF.
+  c.on("will-navigate", (ev) => { if (c.getURL() || !ev.url.startsWith("blob:" + HOME)) ev.preventDefault(); });
+  c.on("did-create-window", (w) => { w.setMenu(null); w.on("page-title-updated", (ev) => ev.preventDefault()); });
+  c.on("will-attach-webview", (ev) => ev.preventDefault());
+  c.setWindowOpenHandler(({ url }) => {
+    if (url.startsWith("blob:app://pdf-desk/")) return { action: "allow", overrideBrowserWindowOptions: { width: 1000, height: 860, title: "Print", autoHideMenuBar: true, webPreferences: { preload: undefined, plugins: true, sandbox: true, contextIsolation: true, nodeIntegration: false } } };
+    if (url === SOURCE) shell.openExternal(url);
+    return { action: "deny" };
+  });
+  c.on("before-input-event", (ev, k) => {
+    if (k.type !== "keyDown") return;
+    const w = BrowserWindow.fromWebContents(c), key = k.key.toLowerCase(), ctrl = k.control && !k.alt && !k.shift;
+    if (!w) return;
+    if (key === "f11") { ev.preventDefault(); w.setFullScreen(!w.isFullScreen()); }
+    else if (ctrl && key === "w") { ev.preventDefault(); w.close(); }
+    else if (ctrl && key === "n") { ev.preventDefault(); openWindow([]); }
+  });
+  // The right-click menu a browser would give.
+  c.on("context-menu", (ev, p) => {
+    const items = p.isEditable ? [{ role: "undo" }, { role: "redo" }, { type: "separator" }, { role: "cut", enabled: p.editFlags.canCut }, { role: "copy", enabled: p.editFlags.canCopy }, { role: "paste", enabled: p.editFlags.canPaste }, { role: "selectAll" }]
+      : p.selectionText.trim() ? [{ role: "copy" }] : [];
+    if (items.length) Menu.buildFromTemplate(items).popup({ window: BrowserWindow.fromWebContents(c) || undefined });
+  });
+});

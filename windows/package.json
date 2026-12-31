@@ -1,0 +1,81 @@
+{
+  "name": "pdf-desk",
+  "productName": "PDF Desk",
+  "version": "1.14.1",
+  "description": "Edit, sign, fill, mark up, measure, combine and compress PDFs. Files stay on your computer.",
+  "author": "PDF Desk",
+  "license": "AGPL-3.0-or-later",
+  "private": true,
+  "main": "main.js",
+  "scripts": {
+    "page": "node page.mjs",
+    "start": "electron .",
+    "build": "node page.mjs && electron-builder --win nsis --x64 --publish never"
+  },
+  "build": {
+    "appId": "io.github.sagarkushwa.pdfdesk",
+    "productName": "PDF Desk",
+    "directories": {
+      "output": "dist",
+      "buildResources": "res"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "app/**"
+    ],
+    "extraFiles": [
+      {
+        "from": "notices",
+        "to": "."
+      }
+    ],
+    "electronLanguages": [
+      "en-US"
+    ],
+    "compression": "maximum",
+    "npmRebuild": false,
+    "win": {
+      "icon": "res/icon.png",
+      "target": "nsis"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "packElevateHelper": false,
+      "createDesktopShortcut": true,
+      "include": "res/openwith.nsh",
+      "artifactName": "PDF-Desk-Setup-${version}.${ext}"
+    },
+    "electronFuses": {
+      "runAsNode": false,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true,
+      "grantFileProtocolExtraPrivileges": false
+    },
+    "publish": {
+      "provider": "github",
+      "owner": "SagarKushwa",
+      "repo": "pdf-desk"
+    }
+  },
+  "devDependencies": {
+    "electron": "^45.8.3",
+    "electron-builder": "^26.18.0",
+    "playwright-core": "^1.66.1"
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11"
+  },
+  "updateHosts": [
+    "github.com",
+    "*.githubusercontent.com"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SagarKushwa/pdf-desk.git",
+    "directory": "windows"
+  }
+}
