@@ -1,7 +1,7 @@
 import { zipSync } from "fflate";
 import { shapeOps, lengthText } from "./shapes.js";
 
-const VERSION = "1.7";
+const VERSION = "1.8";
 
 /* ================= engine link ================= */
 const $ = (s, r = document) => r.querySelector(s);
@@ -1548,11 +1548,13 @@ async function compressDialog() {
   const before = await (async () => { busy("Measuring the file"); try { return (await call("build", { forms: state.forms, pages: forEngine(state.pages) }, { pri: 0 })).bytes.length; } finally { busy(); } })().catch(fail("Could not measure the file."));
   if (!before) return;
   const pick = await dialog((f, close) => {
-    const lim = el("input", { type: "number", class: "in", min: 0.1, step: 0.5, value: load("pd-limit", 10) });
+    // A file that is already under the usual limit gets a goal of about half its size.
+    const usual = +load("pd-limit", 10) || 10, goal = usual * 1048576 < before ? usual : Math.max(0.1, Math.round(before / 1048576 * 5) / 10);
+    const lim = el("input", { type: "number", class: "in", min: 0.1, step: "any", value: goal });
     const opts = [["target", el("span", {}, "Fit under ", lim, " MB"), "Tries the gentlest setting first and stops as soon as it fits."], ["light", "Keep full quality", "Tidies the file without touching pictures."], ["medium", "Balanced", "Pictures at 200 dpi. Good for printing."], ["strong", "Small", "Pictures at 144 dpi. Good for email and screens."], ["max", "Smallest", "Pictures at 96 dpi. Small print in scans may blur."]];
     f.append(el("h2", {}, "Compress"), el("p", {}, `The file is ${mb(before)} now. Text and line drawings stay sharp. Only pictures and scans lose detail.`),
       ...opts.map(([v, t, d], i) => el("label", { class: "choice" }, el("input", { type: "radio", name: "lv", value: v, checked: !i }), el("span", {}, el("b", {}, t), el("small", {}, d)))),
-      actions(btn("Cancel", () => close()), submit(f, "Compress", () => { const v = f.elements.lv.value, m = +lim.value; if (v === "target") { if (!(m > 0)) return lim.focus(); store("pd-limit", m); } close({ level: v, limit: m }); })));
+      actions(btn("Cancel", () => close()), submit(f, "Compress", () => { const v = f.elements.lv.value, m = +lim.value; if (v === "target") { if (!(m > 0)) return lim.focus(); if (m !== goal) store("pd-limit", m); } close({ level: v, limit: m }); })));
   });
   if (!pick) return;
   busy("Compressing");

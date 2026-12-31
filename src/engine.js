@@ -269,7 +269,7 @@ function readSegments(page) {
         cur.chars.push({ c: " ", virtual: true, along: cur.end });
       }
       const prev = cur.chars.at(-1);
-      const ch = { c: blank ? " " : c, along, adv, g, brk: !prev || prev.c === " ", cx: (quad[0] + quad[2] + quad[4] + quad[6]) / 4, cy: (quad[1] + quad[3] + quad[5] + quad[7]) / 4 };
+      const ch = { c: blank ? " " : c, at: near(o[0], o[1]), along, adv, g, brk: !prev || prev.c === " ", cx: (quad[0] + quad[2] + quad[4] + quad[6]) / 4, cy: (quad[1] + quad[3] + quad[5] + quad[7]) / 4 };
       // Fonts that claim giant letters: go by the baseline instead.
       if (Math.hypot(quad[4] - quad[0], quad[5] - quad[1]) > size * 2) { ch.cx = o[0] + dir[0] * adv / 2 + dir[1] * size * 0.3; ch.cy = o[1] + dir[1] * adv / 2 - dir[0] * size * 0.3; }
       if (prev) prev.next = ch;
@@ -368,6 +368,8 @@ function glyphHasInk(font, gid) {
   return ok;
 }
 
+// Look-alikes for special hyphens, spaces and dashes that most fonts don't carry.
+const ALIKE = { "\u2010": "-", "\u2011": "-", "\u00ad": "-", "\u2012": "\u2013", "\u2212": "\u2013", "\u2015": "\u2014", "\u02bc": "\u2019", "\u2032": "'", "\u2033": '"' };
 function encode(font, str, known) {
   const out = [];
   for (const ch of str) {
@@ -376,6 +378,7 @@ function encode(font, str, known) {
     if (gid === undefined) {
       gid = font.encodeCharacter(u);
       if (ch === " ") { if (!gid) gid = -1; }
+      else if (!gid && ALIKE[ch] && (gid = font.encodeCharacter(ALIKE[ch].codePointAt(0)))) { /* looks the same */ }
       else if (!gid || !glyphHasInk(font, gid)) return { missing: ch };
     }
     out.push({ ch, gid, adv: gid < 0 ? 0.28 : font.advanceGlyph(gid) });
@@ -946,7 +949,7 @@ function layoutPage(src, index, edits, noRoom) {
     const taken = [...bands.map((q) => [q[0] - 0.8, q[1] + 0.8]), ...blocks.filter((b) => !inCell.has(b)).map((b) => { const p = b.p, c = [xy(p.dir, b.u0, top(b)), xy(p.dir, b.u1, now(b)), xy(p.dir, b.u0, now(b)), xy(p.dir, b.u1, top(b))].map((q) => q[1]); return [Math.min(...c), Math.max(...c)]; })].filter((q) => q[1] > c1).sort((a, b) => a[0] - b[0]);
     let c2 = c1 + 1.4, found = false;
     for (const q of taken) { if (q[0] - c2 > h + 1) { found = true; break; } c2 = Math.max(c2, q[1]); }
-    if (!found && A.b[3] - 10 - c2 < h) return false;
+    if ((!found || c2 > A.b[3] - 10) && A.b[3] - 10 - c2 < h) return false;
     c2 += 0.4;
     for (const q of bands) if (q[0] > c1 && q[0] < c2) { q[0] += h; q[1] += h; }
     for (const b of blocks) if (!inCell.has(b)) {
@@ -1020,7 +1023,7 @@ function layerOf(doc, obj, keepText) {
     page.destroy();
     const o = doc.findPage(at), c = o.get("Contents");
     let bytes = "";
-    const read = (s) => { const v = s.readStream().asUint8Array(); let t = ""; for (let i = 0; i < v.length; i += 8192) t += String.fromCharCode(...v.subarray(i, i + 8192)); return t; };
+    const read = (s) => { const v = s.readStream().asUint8Array().slice(); let t = ""; for (let i = 0; i < v.length; i += 8192) t += String.fromCharCode(...v.subarray(i, i + 8192)); return t; };
     if (c.isArray()) c.forEach((s) => (bytes += read(s) + "\n")); else if (!c.isNull()) bytes = read(c);
     const box = o.getInheritable("MediaBox");
     return doc.addStream(Uint8Array.from(bytes, (x) => x.charCodeAt(0)), { Type: doc.newName("XObject"), Subtype: doc.newName("Form"), BBox: box, Resources: o.getInheritable("Resources") });
@@ -1047,12 +1050,15 @@ function prepare(doc, obj, res, seen = new Set()) {
     seen.add(id);
     if (!x.get("Resources").isDictionary()) x.put("Resources", res);
     prepare(doc, x, x.get("Resources"), seen);
-    const now = keepWidths(doc, x.readStream().asUint8Array(), x.get("Resources"));
+    const now = keepWidths(doc, x.readStream().asUint8Array().slice(), x.get("Resources"));
     if (now) x.writeStream(now);
   });
 }
 // Some fonts, Cambria among them, claim letters several lines tall. Removing one letter would then also
 // take its neighbours above and below, so such a font gets a twin with sensible heights.
+// The true heights go back once the page is done, so the saved file keeps its fonts as they were.
+let calmed = [];
+function uncalm() { for (const back of calmed) back(); calmed = []; }
 function calmFonts(doc, res) {
   const F = res.get("Font");
   if (!F.isDictionary()) return;
@@ -1061,14 +1067,17 @@ function calmFonts(doc, res) {
     if (!font.isDictionary()) return;
     const box = font.get("FontBBox"), fm = font.get("FontMatrix");
     if (box.isArray() && fm.isArray() && Math.abs((box.get(3).asNumber() - box.get(1).asNumber()) * fm.get(3).asNumber()) > 1.9) {
-      const f = clone(font); f.put("FontBBox", [0, 0, 0, 0]); // all zero means "not stated"
+      const f = clone(font); const em = 1 / fm.get(3).asNumber();
+      f.put("FontBBox", em > 0 ? [0, -0.25 * em, em, 0.95 * em] : [0, 0.95 * em, -em, -0.25 * em]);
+      calmed.push(() => f.put("FontBBox", box));
       swap.push([name, doc.addObject(f)]); return;
     }
     const kids = font.get("DescendantFonts"), low = kids.isArray() ? kids.get(0) : font, D = low.get("FontDescriptor");
     if (!D.isDictionary()) return;
     const v = (k) => { const x = D.get(k); return x.isNumber() ? x.asNumber() : 0; };
     if (v("Ascent") <= 1250 && v("Descent") >= -650 && v("Descent") <= 0) return;
-    const d = clone(D); d.put("Ascent", 950); d.put("Descent", -250);
+    const d = clone(D), up = D.get("Ascent"), down = D.get("Descent"); d.put("Ascent", 950); d.put("Descent", -250);
+    calmed.push(() => { d.put("Ascent", up); d.put("Descent", down); });
     const f = clone(font);
     if (low === font) f.put("FontDescriptor", doc.addObject(d));
     else { const l = clone(low); l.put("FontDescriptor", doc.addObject(d)); const a = doc.newArray(); a.push(doc.addObject(l)); f.put("DescendantFonts", a); }
@@ -1080,7 +1089,7 @@ function preparePage(doc, obj) {
   const res = obj.getInheritable("Resources");
   prepare(doc, obj, res);
   const c = obj.get("Contents"), parts = [];
-  if (c.isArray()) c.forEach((s) => { if (s.isStream()) parts.push(s.readStream().asUint8Array()); }); else if (c.isStream()) parts.push(c.readStream().asUint8Array());
+  if (c.isArray()) c.forEach((s) => { if (s.isStream()) parts.push(s.readStream().asUint8Array().slice()); }); else if (c.isStream()) parts.push(c.readStream().asUint8Array().slice());
   const all = new Uint8Array(parts.reduce((n, b) => n + b.length + 1, 0));
   let at = 0; for (const b of parts) { all.set(b, at); at += b.length; all[at++] = 10; }
   const now = keepWidths(doc, all, res);
@@ -1144,15 +1153,36 @@ function applyEdits(doc, index, edits, src) {
     const { A, blocks, ops } = L;
     const page = doc.loadPage(index);
     const inv = A.inv, T = Matrix.invert(inv);
-    const quads = [], write = [];
+    const quads = [], write = [], going = new Map(), stay = [];
     for (const b of blocks) {
       if (!b.e && !(Math.abs(b.shift) > 0.01) && !b.turn) continue;
       write.push(b);
       for (const c of b.p.chars) {
         if (c.virtual) continue;
-        const r = Math.max(0.05, c.seg.size * 0.04);
-        quads.push([c.cx - r, c.cy - r, c.cx + r, c.cy - r, c.cx - r, c.cy + r, c.cx + r, c.cy + r]);
+        going.set(c.at, { c, own: null });
       }
+    }
+    // Touch each letter where no staying letter reaches, or tall neighbours would go with it.
+    const st = page.toStructuredText("preserve-whitespace");
+    st.walk({ onChar(ch, o, _f, _s, q) {
+      const box = [Math.min(q[0], q[2], q[4], q[6]), Math.min(q[1], q[3], q[5], q[7]), Math.max(q[0], q[2], q[4], q[6]), Math.max(q[1], q[3], q[5], q[7])];
+      const g = going.get(near(o[0], o[1]));
+      if (g) g.own = box; else if (ch.trim()) stay.push(box);
+    } });
+    st.destroy();
+    const rows = new Map(), H = 40; // staying letters by height on the page, to look up quickly
+    for (const k of stay) for (let i = Math.floor(Math.max(k[1], -5e3) / H); i <= Math.floor(Math.min(k[3], 2e4) / H); i++) { if (!rows.has(i)) rows.set(i, []); rows.get(i).push(k); }
+    const nearby = (o) => { const f = []; for (let i = Math.floor(o[1] / H); i <= Math.floor(o[3] / H) && f.length < 5000; i++) for (const k of rows.get(i) || []) if (k[0] < o[2] && k[2] > o[0] && k[1] < o[3] && k[3] > o[1]) f.push(k); return f; };
+    for (const { c, own } of going.values()) {
+      let x = c.cx, y = c.cy, r = Math.max(0.05, c.seg.size * 0.04);
+      const hits = (px, py) => close.some((k) => px + r > k[0] && px - r < k[2] && py + r > k[1] && py - r < k[3]);
+      const close = own ? nearby(own) : [];
+      if (close.length && hits(x, y)) r = 0.1;
+      if (close.length && hits(x, y)) find: for (const fy of [0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8, 0.1, 0.9, 0.05, 0.95]) for (const fx of [0.5, 0.3, 0.7]) {
+        const px = own[0] + (own[2] - own[0]) * fx, py = own[1] + (own[3] - own[1]) * fy;
+        if (!hits(px, py)) { x = px; y = py; break find; }
+      }
+      quads.push([x - r, y - r, x + r, y - r, x - r, y + r, x + r, y + r]);
     }
     const a = page.createAnnotation("Redact");
     a.setQuadPoints(quads);
@@ -1187,6 +1217,7 @@ function applyEdits(doc, index, edits, src) {
     for (const b of write) body += writeBlock(doc, obj, b, A, inv);
     appendContent(doc, obj, body);
   } finally {
+    uncalm();
     if (annots.isNull()) obj.delete("Annots"); else obj.put("Annots", annots);
   }
   return moved;
@@ -1273,6 +1304,7 @@ function eraseUnder(doc, index, it) {
   let left = 0;
   page.toStructuredText("preserve-whitespace").walk({ onChar(c, _o, _f, _s, q) { const mx = (q[0] + q[6]) / 2, my = (q[1] + q[7]) / 2; if (c.trim() && mx > x && mx < x + w && my > y && my < y + h) left++; } });
   page.destroy();
+  uncalm();
   if (left) throw new Error(`Page ${index + 1} has text under an erased area that can't be taken out of this PDF. Delete that white box to save the rest.`);
 }
 
