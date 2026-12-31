@@ -134,6 +134,7 @@ dialog label.f input[type=text],dialog label.f input[type=password]{display:bloc
 .toast button{border:0;background:none;color:inherit;padding:2px}
 .busy{position:fixed;inset:0;background:#17252b59;display:grid;place-items:center;z-index:70}
 .busy>div{background:var(--panel);border-radius:10px;padding:18px 24px;display:flex;gap:14px;align-items:center;font-weight:600}
+.heavy{position:absolute;inset:0;display:flex;flex-direction:column;gap:10px;align-items:center;justify-content:center;text-align:center;padding:20px;color:var(--ink,#17252b);z-index:3}
 .busy i{width:20px;height:20px;border-radius:50%;border:3px solid var(--line);border-top-color:var(--go);animation:sp .8s linear infinite}
 @keyframes sp{to{transform:rotate(1turn)}}
 .dropover{position:fixed;inset:12px;border:3px dashed var(--go);border-radius:16px;background:#edf2f1e6;display:grid;place-items:center;font-size:24px;font-weight:700;z-index:65;pointer-events:none}

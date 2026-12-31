@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="/*CSP*/">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="description" content="Edit, sign, fill, mark up, measure, combine and compress PDFs in your browser. Files stay on your computer.">
 <title>PDF Desk</title>
@@ -51,7 +52,7 @@
   <aside class="side" id="side" hidden></aside>
 </div>
 <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
-<div class="busy" id="busy" hidden><div><i></i><span id="busyText"></span></div></div>
+<div class="busy" id="busy" hidden><div><i></i><span id="busyText"></span><button class="btn" id="stop" type="button" hidden>Stop</button></div></div>
 <div class="dropover" id="dropover" hidden>Drop to add these files</div>
 <dialog id="dlg"></dialog>
 <input type="file" id="pick" accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg" multiple hidden>
