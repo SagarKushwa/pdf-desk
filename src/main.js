@@ -2,7 +2,7 @@ import { zipSync } from "fflate";
 import { shapeOps, lengthText } from "./shapes.js";
 import * as C from "./compare.js";
 
-const VERSION = "1.16";
+const VERSION = "1.17";
 
 /* ================= engine link ================= */
 const $ = (s, r = document) => r.querySelector(s);
@@ -153,7 +153,7 @@ let state = { pages: [], forms: {} }; // forms: source id -> field name -> value
 let past = [], future = [], savedState = state;
 let mode = "select"; // select | edit | text | place
 let view = "start"; // start | viewer | organize
-let zoom = 1, fit = true, current = 0;
+let zoom = 1, fit = true, current = 0; // fit: false, true (width, but not huge), "width", "height" or "page"
 let selItem = null, picked = new Set(), anchorPick = 0;
 let placing = null, seqId = 1, outName = "";
 
@@ -173,6 +173,49 @@ function commit(pages, forms = state.forms) {
 const setPage = (id, fn) => commit(state.pages.map((p) => (p.id === id ? { ...p, ...fn(p) } : p)));
 function undo() { if (!past.length) return; closePop(); future.push(state); state = past.pop(); refresh(); }
 function redo() { if (!future.length) return; closePop(); past.push(state); state = future.pop(); refresh(); }
+
+/* ================= theme ================= */
+const THEMES = [["light", "Light"], ["dark", "Dark"], ["system", "System", "Same as your device"]];
+let theme = "system";
+// pdTheme, at the top of the page, puts a choice into effect. Without a choice it reads the one kept from last time.
+function setTheme(c) {
+  theme = pdTheme(c);
+  const name = THEMES.find((t) => t[0] === theme)[1];
+  $("#themeBtn").replaceChildren(icon("t-" + theme)); $("#themeBtn").title = `Theme: ${name}`; $("#themeBtn").setAttribute("aria-label", `Theme: ${name}`);
+}
+const themeMenu = () => openMenu($("#themeBtn"), THEMES.map(([k, name, more]) => ({ name, more, pic: "t-" + k, on: k === theme, go: () => { setTheme(k); store("pd-theme", k); } })));
+
+/* ---------- small menus under a button ---------- */
+let menuOf = null; // the button whose menu is open
+function closeMenu() {
+  if (!menuOf) return;
+  const b = menuOf, had = $("#menu").contains(document.activeElement); menuOf = null;
+  $("#menu").hidden = true; b.setAttribute("aria-expanded", false);
+  if (had) b.focus();
+}
+// items: { name, more, pic, on, go }, or null for a line
+function openMenu(b, items) {
+  const m = $("#menu"), same = menuOf === b;
+  closeMenu(); if (same) return;
+  menuOf = b; m.setAttribute("aria-label", b.title || b.getAttribute("aria-label")); b.setAttribute("aria-expanded", true);
+  m.replaceChildren(...items.map((it) => it ? el("button", { type: "button", role: "menuitemradio", "aria-checked": !!it.on, onclick: () => { closeMenu(); it.go(); } }, it.pic ? icon(it.pic) : "", el("span", {}, it.name, it.more ? el("small", {}, it.more) : "")) : el("hr")));
+  m.hidden = false;
+  const r = b.getBoundingClientRect();
+  m.style.top = r.bottom + 6 + "px"; m.style.left = Math.max(8, Math.min(r.left, innerWidth - m.offsetWidth - 8)) + "px";
+  (m.querySelector("[aria-checked=true]") || m.querySelector("button")).focus();
+}
+$("#themeBtn").onclick = themeMenu;
+$("#menu").onkeydown = (e) => {
+  const all = [...$("#menu").querySelectorAll("button")], at = all.indexOf(document.activeElement), to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: -1 }[e.key];
+  if (to !== undefined) { e.preventDefault(); all.at(to % all.length).focus(); }
+  if (e.key === "Escape" || e.key === "Tab") { e.preventDefault(); closeMenu(); }
+  e.stopPropagation();
+};
+addEventListener("pointerdown", (e) => { if (menuOf && !$("#menu").contains(e.target) && !menuOf.contains(e.target)) closeMenu(); }, true);
+addEventListener("resize", closeMenu);
+matchMedia("(prefers-color-scheme:dark)").addEventListener("change", () => setTheme(theme));
+addEventListener("storage", (e) => { if (e.key === "pd-theme") setTheme(); }); // chosen in another window
+setTheme();
 
 /* ================= messages ================= */
 function toast(msg, kind = "", ms) {
@@ -202,6 +245,7 @@ const plain = (e) => {
   return /alloc|memory/i.test(m) ? "There was not enough memory. Close other tabs and try again, or work on fewer pages at a time." : `Part of this file is damaged, or uses something PDF Desk does not know. (Detail: ${m.replace(/[.\s]+$/, "").slice(0, 120)}.)`;
 };
 
+let endDialog = null; // tells whoever asked that the dialog is closed
 function dialog(build) {
   return new Promise((done) => {
     const d = $("#dlg");
@@ -209,8 +253,12 @@ function dialog(build) {
     const close = (v) => { result = v ?? null; d.close(); };
     const form = el("form", { method: "dialog", noValidate: true, onsubmit: (e) => e.preventDefault() });
     build(form, close);
+    // The browser reports a closed dialog a moment later. The next one may be open by then, and must not be emptied by it.
+    if (d.open) d.close();
+    endDialog?.();
     d.replaceChildren(form);
-    d.onclose = () => { d.replaceChildren(); done(result); };
+    endDialog = () => { endDialog = null; d.replaceChildren(); done(result); };
+    d.onclose = () => { if (!d.open) endDialog?.(); };
     d.showModal();
     const f = form.querySelector("[data-focus]"); if (f) { f.focus(); f.select && f.select(); }
   });
@@ -417,6 +465,7 @@ async function tool(name) {
   if (name === "add") return choose({ at: state.pages.length });
   if (name === "split") return splitDialog();
   if (name === "compress") return compressDialog();
+  setFold("side", false);
   if (name === "compare") return compareDialog();
   if (view !== "viewer") setView("viewer");
   setMode(name);
@@ -438,6 +487,21 @@ function tip(text, action) {
   const t = $("#tip"); t.hidden = !text;
   if (text) t.replaceChildren(el("span", {}, text), action || el("button", { onclick: () => setMode("select") }, "Done"));
 }
+/* ---------- side bars that fold away ---------- */
+// The tool bar shrinks to its pictures and the page list to a strip; both are kept for next time. The panel on the right opens again with the next tool.
+const folds = { rail: false, thumbs: false, side: false, ...load("pd-folds", {}) };
+$("#rail").prepend(el("button", { class: "fold", id: "foldRail", type: "button" }));
+const FOLDS = { rail: ["#foldRail", "tool names"], thumbs: ["#foldThumbs", "page list"], side: ["#foldSide", "panel"] };
+function setFold(k, shut) {
+  folds[k] = shut;
+  const [id, name] = FOLDS[k], b = $(id), say = `${shut ? "Show" : "Hide"} ${name}`;
+  b.parentNode.classList.toggle("shut", shut); b.querySelector("svg")?.remove(); b.append(icon("fold"));
+  b.title = say; b.setAttribute("aria-label", say); b.setAttribute("aria-expanded", !shut);
+  if (k === "rail") for (const t of TOOLS) if (t) $("#t-" + t[0]).title = shut ? t[1] : "";
+  if (k === "thumbs" && !shut) $("#thumbs").children[current]?.scrollIntoView({ block: "nearest" });
+}
+for (const k of ["rail", "thumbs", "side"]) { setFold(k, k !== "side" && folds[k] === true); $(FOLDS[k][0]).onclick = () => { setFold(k, !folds[k]); if (k !== "side") store("pd-folds", { rail: folds.rail, thumbs: folds.thumbs }); }; }
+
 function setView(v) {
   view = v;
   $("#start").hidden = v !== "start"; $("#viewer").hidden = v !== "viewer"; $("#organize").hidden = v !== "organize"; $("#compare").hidden = v !== "compare";
@@ -450,7 +514,7 @@ function setView(v) {
 function chrome() {
   const has = state.pages.length > 0;
   $("#thumbs").hidden = view !== "viewer";
-  for (const b of $("#rail").querySelectorAll("button")) {
+  for (const b of $("#rail").querySelectorAll("[id^=t-]")) {
     const id = b.id.slice(2);
     b.disabled = !has && id !== "compare";
     const on = id === "compare" ? view === "compare" : id === "organize" ? view === "organize" : view === "viewer" && (mode === id || (mode === "place" && placing?.from === id));
@@ -489,7 +553,7 @@ function layout() {
   state.pages.forEach((p, i) => { const s = sheets.get(p.id); if (s) position(s, p, i, full); });
   const live = new Set(state.pages.map((p) => p.id));
   for (const [id, s] of sheets) if (!live.has(id)) { s.node.remove(); sheets.delete(id); }
-  $("#zval").textContent = Math.round(zoom * 100) + "%";
+  showZoom(zoom);
   paint();
 }
 function position(s, p, i, full = stack.offsetWidth) {
@@ -570,7 +634,7 @@ viewer.addEventListener("scroll", () => requestAnimationFrame(paint), { passive:
 const scrollMain = (y) => { viewer.scrollTop = y; };
 function goTo(i) {
   current = i;
-  if (fit) { fitWidth(); current = i; }
+  if (fit) { current = i; fitPage(); }
   const p = state.pages[i];
   if (p) {
     viewer.scrollTop = tops[i] - 10;
@@ -596,20 +660,51 @@ function setZoom(z, cx, cy) {
   viewer.scrollLeft = (stack.offsetWidth - pw(p) * zoom) / 2 + fx * pw(p) * zoom - cx;
   paint();
 }
-function fitWidth() {
-  const p = state.pages[current]; if (!p) return;
-  zoom = Math.min(1.6, Math.max(0.1, (viewer.clientWidth - GAP * 2 - 14) / pw(p))); layout();
+// The size at which a page of w by h fills the room. A page that was just opened fills the width without getting huge.
+function fitScale(how, roomW, roomH, w, h) {
+  const across = roomW / w, down = roomH / h;
+  return Math.min(8, Math.max(0.05, how === true ? Math.min(1.6, across) : how === "width" ? across : how === "height" ? down : Math.min(across, down)));
 }
-$("#zin").onclick = () => { if (tab.cmp) return zoomCompare(1.25); fit = false; setZoom(zoom * 1.25); };
-$("#zout").onclick = () => { if (tab.cmp) return zoomCompare(0.8); fit = false; setZoom(zoom / 1.25); };
-$("#zval").onclick = () => { if (tab.cmp) return zoomCompare(0); fit = true; const c = current; closePop(); goTo(c); };
+function fitPage() {
+  const p = state.pages[current]; if (!p) return;
+  zoom = fitScale(fit, viewer.clientWidth - GAP * 2 - 14, viewer.clientHeight - GAP * 2, pw(p), ph(p)); layout();
+}
+// Shown the way other PDF programs do: at 100% a page has its real paper size (a screen has 96 dots to the inch, a PDF 72).
+const REAL = 96 / 72, asShown = (z) => Math.round(z / REAL * 100);
+function showZoom(z) { const i = $("#zval"); if (document.activeElement !== i || !i.dirty) i.value = asShown(z) + "%"; }
+const zoomNow = () => (tab.cmp ? tab.cmp.scale : zoom);
+function zoomTo(z) { if (tab.cmp) return zoomCompare(z, false); fit = false; setZoom(z); }
+function fitTo(how) { if (tab.cmp) return zoomCompare(0, how); fit = how; const c = current; closePop(); goTo(c); }
+$("#zin").onclick = () => zoomTo(zoomNow() * 1.25);
+$("#zout").onclick = () => zoomTo(zoomNow() / 1.25);
+{
+  const i = $("#zval"), back = () => { i.dirty = false; showZoom(zoomNow()); };
+  const use = () => { const n = parseFloat(i.value.replace(",", ".").replace(/[^\d.]/g, "")); const go = i.dirty && n > 0; i.dirty = false; if (go && n !== asShown(zoomNow())) zoomTo(n / 100 * REAL); showZoom(zoomNow()); };
+  i.onfocus = () => i.select();
+  i.onpointerdown = (e) => { if (!i.dirty) { e.preventDefault(); i.focus(); i.select(); } }; // a click marks the old number, so typing replaces it
+  i.oninput = () => { i.dirty = true; };
+  i.onblur = use;
+  i.onkeydown = (e) => {
+    if (e.key === "Enter") { e.preventDefault(); use(); i.select(); }
+    if (e.key === "Escape") { back(); i.select(); }
+    if (e.key === "ArrowDown") { e.preventDefault(); use(); zoomMenu(); }
+  };
+}
+function zoomMenu() {
+  const c = tab.cmp, how = c ? !c.zoom && (c.fit ?? true) : fit, n = asShown(zoomNow());
+  const f = (k, name) => ({ name, on: how === k || (k === "width" && how === true && zoomNow() < 1.6), go: () => fitTo(k) });
+  openMenu($("#zmenu"), [f("width", "Fit width"), f("height", "Fit height"), f("page", "Fit whole page"), null,
+    ...[25, 50, 75, 100, 125, 150, 200, 300, 400].map((v) => ({ name: v + "%", more: v === 100 ? "Real paper size" : "", on: !how && n === v, go: () => zoomTo(v / 100 * REAL) }))]);
+}
+$("#zmenu").onclick = zoomMenu;
 viewer.addEventListener("wheel", (e) => { if (!e.ctrlKey) return; e.preventDefault(); fit = false; setZoom(zoom * Math.exp(-e.deltaY / 300), e.clientX, e.clientY); }, { passive: false });
-let lastWidth = 0;
+let lastWidth = 0, lastHeight = 0;
 new ResizeObserver(() => {
   if (view !== "viewer" || !state.pages.length) return;
   const wide = viewer.clientWidth !== lastWidth; lastWidth = viewer.clientWidth;
+  const tall = viewer.clientHeight !== lastHeight && (fit === "height" || fit === "page"); lastHeight = viewer.clientHeight;
   // Only a new width needs a new fit; a panel opening below must not move the page.
-  if (fit && !pop && wide) goTo(current); else layout();
+  if (fit && !pop && (wide || tall)) goTo(current); else layout();
 }).observe(viewer);
 
 /* ---------- thumbnails ---------- */
@@ -1288,6 +1383,7 @@ const DATES = [
 ];
 function side() {
   const s = $("#side");
+  $("#foldSide span").textContent = view === "compare" ? "Differences" : "Options";
   if (view === "compare") { s.hidden = false; return compareSide(s); }
   s.hidden = !(view === "viewer" && (mode === "sign" || mode === "date" || mode === "mark" || mode === "measure"));
   if (s.hidden) return;
@@ -2107,15 +2203,16 @@ function keepPlace(fn) { // keeps the same part of the pages in view when their 
   fn(); layCompare();
   if (r) c.y = r.top + f * r.high;
 }
-function zoomCompare(k) {
+function zoomCompare(z, how) {
   const c = tab.cmp, x = $("#cscroll").scrollLeft / c.scale;
-  keepPlace(() => { c.zoom = k ? Math.min(8, Math.max(0.1, c.scale * k)) : 0; });
+  keepPlace(() => { c.zoom = z ? Math.min(8, Math.max(0.1, z)) : 0; c.fit = how || undefined; });
   c.x = x * c.scale; showCompare();
 }
 function layCompare() {
   const c = tab.cmp, box = $("#cscroll"), [A, B] = c.sides || [[], []];
   const wide = Math.max(1, ...A.map((p) => p.w), ...B.map((p) => p.w)), room = (c.mode === "side" ? (box.clientWidth - CGAP) / 2 : box.clientWidth) - CGAP * 2;
-  c.scale = c.zoom || Math.min(1.6, Math.max(0.05, room / wide));
+  const tall = Math.max(1, ...A.map((p) => p.h), ...B.map((p) => p.h));
+  c.scale = c.zoom || fitScale(c.fit ?? true, room, box.clientHeight - CLAB - CGAP, wide, tall);
   let y = 0;
   for (const r of c.rows) { r.top = y; r.high = Math.round(Math.max(r.a != null ? A[r.a].h : 0, r.b != null ? B[r.b].h : 0) * c.scale) + CLAB + CGAP; y += r.high; }
   c.high = y; c.over = Math.max(0, wide * c.scale - room);
@@ -2143,7 +2240,7 @@ function drawCompare() {
   $("#cwide").style.width = box.clientWidth + c.over + "px";
   $("#cwide").replaceChildren(el("div", { class: "cin", style: { width: box.clientWidth + "px" } }, ...cnodes));
   c.rows.forEach((r, i) => drawMarks(i));
-  $("#zval").textContent = Math.round(c.scale * 100) + "%";
+  showZoom(c.scale);
   paintCompare();
 }
 function drawMarks(i) {
@@ -2216,7 +2313,7 @@ function paintCompare() {
   }, 140);
 }
 $("#cscroll").addEventListener("scroll", () => requestAnimationFrame(paintCompare), { passive: true });
-$("#cscroll").addEventListener("wheel", (e) => { if (!e.ctrlKey) return; e.preventDefault(); zoomCompare(Math.exp(-e.deltaY / 300)); }, { passive: false });
+$("#cscroll").addEventListener("wheel", (e) => { if (!e.ctrlKey) return; e.preventDefault(); zoomTo(zoomNow() * Math.exp(-e.deltaY / 300)); }, { passive: false });
 let cwas = 0;
 new ResizeObserver(() => { const w = $("#cscroll").clientWidth; if (view === "compare" && tab.cmp && w && w !== cwas) { cwas = w; keepPlace(() => {}); showCompare(); } }).observe($("#cscroll"));
 
@@ -2238,7 +2335,7 @@ addEventListener("keydown", (e) => {
   if (c && k === "y") { e.preventDefault(); return redo(); }
   if (c && (k === "=" || k === "+")) { e.preventDefault(); return $("#zin").click(); }
   if (c && k === "-") { e.preventDefault(); return $("#zout").click(); }
-  if (c && k === "0") { e.preventDefault(); return $("#zval").click(); }
+  if (c && k === "0") { e.preventDefault(); return fitTo("width"); }
   if (view === "compare") { if (!c && (k === "n" || k === "p")) stepChange(k === "n" ? 1 : -1); return; }
   if (view === "organize") {
     if (c && k === "a") { e.preventDefault(); picked = new Set(state.pages.map((p) => p.id)); return markCards(); }

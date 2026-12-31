@@ -12,6 +12,8 @@ A free PDF editor that runs in your browser. Your files stay on your computer: n
 - Reorder, turn, delete, combine and split pages
 - Compress, or fit under a size you choose
 - Find and print
+- Zoom by typing a number, or fit the width, height or whole page
+- Light, dark or system theme, and side bars that fold away
 
 It saves a new copy. Your original is never changed.
 

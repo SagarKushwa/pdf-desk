@@ -7,6 +7,10 @@
 <meta name="description" content="Edit, sign, fill, mark up, measure, combine, compare and compress PDFs in your browser. Files stay on your computer.">
 <title>PDF Desk</title>
 <link rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMwYjYzNTAiLz48cGF0aCBkPSJNMTkgMTBoMTdsMTEgMTF2MjVIMTl6IiBmaWxsPSIjZmZmIi8+PHBhdGggZD0iTTM2IDEwdjExaDExeiIgZmlsbD0iI2E5ZDNjNiIvPjxwYXRoIGQ9Ik0yNSAyOGgxNk0yNSAzNWgxMSIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMGI2MzUwIiBzdHJva2Utd2lkdGg9IjMuNTAwIiBzdHJva2UtbGluZWNhcD0icm91bmQiLz48cmVjdCB4PSI5IiB5PSI0NiIgd2lkdGg9IjQ2IiBoZWlnaHQ9IjYiIHJ4PSIzIiBmaWxsPSIjZThhMzE3Ii8+PC9zdmc+">
+<script>/* The chosen look is set before anything is drawn, so a dark window never flashes white. */
+function pdTheme(c){if(!c){try{c=JSON.parse(localStorage.getItem("pd-theme"))}catch(e){}}if(c!=="light"&&c!=="dark")c="system";
+document.documentElement.dataset.theme=c==="dark"||c==="system"&&matchMedia("(prefers-color-scheme:dark)").matches?"dark":"light";return c}
+pdTheme()</script>
 <style>/*CSS*/</style>
 </head>
 <body>
@@ -19,18 +23,19 @@
   </div>
   <div class="group" id="zoomBtns">
     <button class="ib" id="zout" title="Zoom out" aria-label="Zoom out"><svg><use href="#i-minus"/></svg></button>
-    <button class="zoomv" id="zval" title="Fit to width">100%</button>
+    <span class="zoombox"><input id="zval" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" value="100%" title="Type a zoom, such as 140" aria-label="Zoom"><button id="zmenu" type="button" title="Zoom choices" aria-label="Zoom choices" aria-haspopup="menu"><svg><use href="#i-down"/></svg></button></span>
     <button class="ib" id="zin" title="Zoom in" aria-label="Zoom in"><svg><use href="#i-plus"/></svg></button>
   </div>
   <button class="ib" id="findBtn" title="Find (Ctrl+F)" aria-label="Find"><svg><use href="#i-find"/></svg></button>
   <button class="ib" id="printBtn" title="Print (Ctrl+P)" aria-label="Print"><svg><use href="#i-print"/></svg></button>
+  <button class="ib" id="themeBtn" title="Theme" aria-label="Theme" aria-haspopup="menu"></button>
   <button class="btn" id="openBtn">Open</button>
   <button class="btn primary" id="saveBtn">Save a copy</button>
 </header>
 <nav class="dtabs" id="tabs" aria-label="Open files" hidden></nav>
 <div class="body">
   <nav class="rail" id="rail" aria-label="Tools"></nav>
-  <aside class="thumbs" id="thumbs" aria-label="Page list"></aside>
+  <div class="thumbbox"><button class="fold" id="foldThumbs" type="button"><span>Pages</span></button><aside class="thumbs" id="thumbs" aria-label="Page list"></aside></div>
   <main id="main">
     <div class="tip" id="tip" hidden></div>
     <div class="find" id="find" role="search" hidden></div>
@@ -56,8 +61,9 @@
       <div class="cscroll" id="cscroll" tabindex="0"><div id="cwide"></div></div>
     </section>
   </main>
-  <aside class="side" id="side" hidden></aside>
+  <div class="sidebox"><button class="fold" id="foldSide" type="button"><span>Options</span></button><aside class="side" id="side" hidden></aside></div>
 </div>
+<div class="menu" id="menu" role="menu" hidden></div>
 <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
 <div class="busy" id="busy" hidden><div><i></i><span id="busyText"></span><button class="btn" id="stop" type="button" hidden>Stop</button></div></div>
 <div class="dropover" id="dropover" hidden>Drop to add these files</div>
@@ -98,6 +104,10 @@
 <symbol id="i-m-run" viewBox="0 0 24 24"><path d="M4 18 9 7l5 8 6-9"/></symbol>
 <symbol id="i-m-area" viewBox="0 0 24 24"><path d="M4 8 14 4l6 7-4 9H6z"/></symbol>
 <symbol id="i-compare" viewBox="0 0 24 24"><path d="M4 5h6v14H4zM14 5h6v14h-6zM6 9h2M6 12h2M16 9h2M16 15h2"/></symbol>
+<symbol id="i-t-light" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.600 5.600 7 7M17 17l1.400 1.400M5.600 18.400 7 17M17 7l1.400-1.400"/></symbol>
+<symbol id="i-t-dark" viewBox="0 0 24 24"><path d="M20 14.500A8.500 8.500 0 0 1 9.500 4a8.500 8.500 0 1 0 10.500 10.500z"/></symbol>
+<symbol id="i-t-system" viewBox="0 0 24 24"><path d="M3 5h18v11H3zM9 20h6M12 16v4"/></symbol>
+<symbol id="i-fold" viewBox="0 0 24 24"><path d="m11 6-6 6 6 6M18 6l-6 6 6 6"/></symbol>
 <symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
 </defs></svg>
 <script type="module">/*JS*/</script>
