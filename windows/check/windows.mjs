@@ -20,6 +20,8 @@ async function start(...files) {
   const p = await until(() => b.contexts()[0].pages().find((p) => p.url() === "app://pdf-desk/"), 20000); p.on("pageerror", (e) => errs.push(e.message)); return p;
 }
 const F = path.join(DOCS, "con tract é.pdf"); fs.copyFileSync("check/pdf/contract.pdf", F); const G = path.join(DOCS, "fields.pdf"); fs.copyFileSync("check/pdf/fields.pdf", G);
+// Small copies of some pictures go into the log, for whoever reads only that.
+const show = (...n) => { for (const f of n) { const j = ps(`Add-Type -AssemblyName System.Drawing; $i=[Drawing.Image]::FromFile('${path.join(SHOTS, f)}.png'); $s=New-Object Drawing.Bitmap $i,800,([int](800*$i.Height/$i.Width)); $m=New-Object IO.MemoryStream; $s.Save($m,[Drawing.Imaging.ImageFormat]::Jpeg); [Convert]::ToBase64String($m.ToArray())`); console.log(`PICTURE ${f}`); for (const l of j.match(/.{1,4000}/g) || []) console.log("PIC " + l); } };
 const asked = []; const srv = http.createServer((q, r) => {
   const f = path.join(newDir, decodeURIComponent(q.url.split("?")[0])); asked.push(q.url.split("?")[0] + (q.headers.range ? " (part)" : ""));
   if (!fs.existsSync(f)) { r.statusCode = 404; return r.end(); } const d = fs.readFileSync(f), m = /^bytes=(\d+)-(\d+)$/.exec(q.headers.range || "");
@@ -31,7 +33,7 @@ try {
   let p = await start(F); check("opens a PDF", await until(async () => /con tract é/.test(await p.title())), await p.title()); await nap(1500); shot("1-open");
   await p.click("#t-text"); const m = await p.locator("main").first().boundingBox(); await p.mouse.click(m.x + m.width / 2, m.y + 300); await p.keyboard.type("Added on Windows"); await p.keyboard.press("Control+Enter"); await nap(1500);
   await p.click("#saveBtn"); await p.click("dialog .primary"); await nap(4000); shot("2-save");
-  const S = path.join(DOCS, "saved.pdf"); keys("^a"); keys(S.replace(/[~+^%(){}]/g, "{$&}")); await nap(500); keys("{ENTER}");
+  const S = path.join(DOCS, "saved.pdf"); const front = (n) => ps(`(New-Object -ComObject WScript.Shell).AppActivate('${n}')`); check("save window", front("Save As") === "True"); await nap(500); keys("^a"); keys(S.replace(/[~+^%(){}]/g, "{$&}")); await nap(500); keys("{ENTER}");
   check("saves through the Windows save window", await until(() => fs.existsSync(S) && fs.statSync(S).size > 10000, 15000)); await nap(2000); shot("3-saved"); check("nothing left unsaved", !(await p.title()).startsWith("•"), await p.title());
   await p.click("#printBtn"); const pr = await until(() => ps(`Get-Process 'PDF Desk' | Where-Object MainWindowTitle -eq 'Print' | Select-Object -Expand MainWindowTitle`) === "Print", 20000); await nap(2500); shot("4-print"); check("print window", !!pr);
   keys("^p"); await nap(5000); shot("5-print-dialog"); keys("{ESC}"); await nap(1000);
@@ -58,4 +60,4 @@ try {
   for (let i = 0; i < 6 && running(); i++) { closeAll(); await nap(1500); }
   execFileSync(path.join(HOME, "Uninstall PDF Desk.exe"), ["/S"], { timeout: 60000 }); check("uninstalls", await until(() => !fs.existsSync(EXE), 40000)); await nap(2000); check("Open with is gone", !/PDFDesk\.pdf/.test(reg("Classes\\.pdf\\OpenWithProgids")));
 } catch (e) { bad++; console.log("FAIL  stopped:", e.message.split("\n").slice(0, 3).join(" ")); shot("stopped"); }
-check("no errors on the page", !errs.length, JSON.stringify(errs)); ps(`Stop-Process -Name 'PDF Desk' -Force -ErrorAction SilentlyContinue`); srv.close(); console.log(bad ? `${bad} FAILED` : "ALL OK"); process.exit(bad ? 1 : 0);
+check("no errors on the page", !errs.length, JSON.stringify(errs)); ps(`Stop-Process -Name 'PDF Desk' -Force -ErrorAction SilentlyContinue`); srv.close(); show("1-open", "2-save", "3-saved", "4-print", "5-print-dialog", "8b-ask"); console.log(bad ? `${bad} FAILED` : "ALL OK"); process.exit(bad ? 1 : 0);
