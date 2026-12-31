@@ -1,8 +1,9 @@
 import { zipSync } from "fflate";
 import { shapeOps, lengthText } from "./shapes.js";
 import * as C from "./compare.js";
+import { cat, inv, span as reachOf, pack, each } from "./sums.js";
 
-const VERSION = "1.17";
+const VERSION = "1.18";
 
 /* ================= engine link ================= */
 const $ = (s, r = document) => r.querySelector(s);
@@ -61,8 +62,8 @@ const engineReady = (async () => { parts = await Promise.all([unpack("wjs"), unp
 // Some PDFs hold pages that would take hours to draw, by mistake or on purpose. The engine is then stopped and started
 // again with the same files, and that page is left alone, so the rest of the work goes on.
 const heavy = new Map(); // "source/page" -> times it was given up
-const LIMIT = { render: 40e3, text: 40e3, checkEdit: 60e3, checkText: 20e3, fields: 60e3, open: 180e3 };
-const pageOf = (q) => (/^(render|text|checkEdit)$/.test(q.op) ? q.args.src + "/" + q.args.index : null);
+const LIMIT = { render: 40e3, text: 40e3, checkEdit: 60e3, objects: 40e3, pick: 40e3, pickIn: 40e3, boxOf: 40e3, lift: 40e3, checkText: 20e3, fields: 60e3, open: 180e3 };
+const pageOf = (q) => (/^(render|text|checkEdit|objects|pick|pickIn|boxOf|lift)$/.test(q.op) ? q.args.src + "/" + q.args.index : null);
 const STOPPED = { slow: "This page is too complex to work with here. It stays in your file unchanged.", died: "Something in this file broke the PDF engine, so it was started again. Your work is still here.", user: "You stopped it. Nothing was saved and your work is still here." };
 let restarting = null;
 function restart(why) {
@@ -454,7 +455,7 @@ function drawTabs() {
 
 /* ================= views ================= */
 const TOOLS = [
-  ["select", "Select", "select"], ["edit", "Edit text", "edit"], ["text", "Add text", "text"], ["date", "Add date", "date"], ["sign", "Sign", "sign"], ["mark", "Mark up", "mark"], ["measure", "Measure", "measure"], null,
+  ["select", "Select", "select"], ["edit", "Edit text", "edit"], ["objects", "Edit objects", "objects"], ["text", "Add text", "text"], ["date", "Add date", "date"], ["sign", "Sign", "sign"], ["mark", "Mark up", "mark"], ["measure", "Measure", "measure"], null,
   ["organize", "Pages", "pages"], ["add", "Add files", "add"], ["split", "Split", "split"], ["compress", "Compress", "compress"], ["compare", "Compare", "compare"],
 ];
 for (const t of TOOLS) $("#rail").append(t ? el("button", { id: "t-" + t[0], onclick: () => tool(t[0]) }, icon(t[2]), t[1]) : el("hr"));
@@ -473,11 +474,13 @@ async function tool(name) {
 const TIPS = {
   edit: "Click any text to change it. Longer text wraps, and what is below moves down.",
   text: "Click on the page where the text should start.",
+  objects: "Click a picture, drawing or block of text. Drag it to move it, or drag a corner to resize it. Press Delete to remove it.",
 };
 function setMode(m) {
   mode = m; placing = null; stopDraw(); $(".ghost")?.remove(); document.body.classList.remove("placing");
-  document.body.classList.toggle("addtext", m === "text");
+  document.body.classList.toggle("addtext", m === "text"); document.body.classList.toggle("objects", m === "objects");
   if (m !== "select") selItem = null;
+  letGo();
   tip(TIPS[m]);
   document.body.classList.toggle("drawing", drawing());
   side();
@@ -591,8 +594,8 @@ function paint() {
       s.key = key;
       const fresh = () => sheets.get(p.id) !== s || s.key !== key;
       call("render", { src: p.src, index: p.index, rot: p.rot, edits: p.edits, forms: state.forms[p.src], scale }, { pri: see ? 0 : 2, stale: fresh })
-        .then((r) => { if (r && !fresh()) { s.note?.remove(); put(s.base, r); s.detail?.remove(); s.detail = null; detail(); } })
-        .catch((e) => { if (e.gaveUp) return tooHeavy(p, s); if (!s.bad) { s.bad = true; fail(`Page ${i + 1} could not be drawn.`)(e); } });
+        .then((r) => { if (r && !fresh()) { s.note?.remove(); put(s.base, r); s.detail?.remove(); s.detail = null; landed(s); detail(); } })
+        .catch((e) => { landed(s); if (e.gaveUp) return tooHeavy(p, s); if (!s.bad) { s.bad = true; fail(`Page ${i + 1} could not be drawn.`)(e); } });
     }
     drawLayer(p, s);
   });
@@ -893,8 +896,8 @@ async function printFile() {
 }
 function drawLayers() { for (const p of state.pages) { const s = sheets.get(p.id); if (s) { s.lkey = null; drawLayer(shown(p), s); } } }
 function drawLayer(p, s) {
-  drawFields(p, s);
-  const key = [mode === "edit" ? 1 : mode === "select" ? 2 : 0, find.q, find.at, zoom, pageKey(p), selItem, JSON.stringify(p.items.map(({ image, ...r }) => r))].join("|");
+  drawFields(p, s); drawFrame(p, s);
+  const key = [mode === "edit" ? 1 : mode === "select" ? 2 : mode === "objects" ? 3 : 0, find.q, find.at, zoom, pageKey(p), selItem, JSON.stringify(p.items.map(({ image, ...r }) => r))].join("|");
   if (s.lkey === key || drag) return;
   s.lkey = key;
   s.layer.replaceChildren(...p.items.map((it) => itemNode(p, it)));
@@ -915,6 +918,11 @@ function drawLayer(p, s) {
     }
     s.layer.prepend(f);
   }).catch(() => {});
+  if (mode === "objects") partsOf(p).then(({ list }) => {
+    if (s.lkey !== key || mode !== "objects") return;
+    if (list.length <= 700) s.layer.prepend(...list.map((b) => el("div", { class: "ob", style: boxStyle(b) })));
+    if (state.pages[current]?.id === p.id) tip(list.length ? TIPS.objects : "There is nothing on this page to pick.");
+  }).catch((e) => { if (s.lkey === key && state.pages[current]?.id === p.id) tip(plain(e)); });
   if (mode === "edit") {
     textOf(p, 0).then(({ paras: segs }) => {
       if (s.lkey !== key || mode !== "edit") return;
@@ -1196,8 +1204,10 @@ function editSeg(p, g) {
     if (col.value !== hex(g.color)) edit.color = unhex(col.value);
     if (align !== g.align) edit.align = align;
     const same = text === g.text && !edit.size && !edit.color && !edit.align && JSON.stringify(runs) === JSON.stringify(sameRuns(g.runs));
-    const edits = { ...state.pages.find((q) => q.id === p.id).edits };
+    const was = state.pages.find((q) => q.id === p.id).edits;
+    let edits = was["#"] ? { "~": was } : { ...was }; // words go on top of what was moved before
     if (same) delete edits[g.id]; else edits[g.id] = edit;
+    if (edits["~"] && Object.keys(edits).length === 1) edits = edits["~"];
     return { edit, edits, same };
   };
   // Redraw the page shortly after each change, so it shows what Apply will give.
@@ -1255,6 +1265,210 @@ function editSeg(p, g) {
   const n = g.lines > 1 || e ? joinRuns(start).length : 0;
   rich.select(n, joinRuns(start).length); bar.mark();
 }
+
+/* ---------- moving, resizing and deleting what is already on the page ---------- */
+const KINDS = { image: "Picture", text: "Text", note: "Comment", mixed: "Several parts" };
+let thing = null; // what is chosen: {pid, r: numbers of its parts, box, kind, turn, base, key, hole, up}
+let hover = null, lastDown = { t: 0 }, lastNudge = 0;
+const ask = (op, p, more, pri = 0) => call(op, { src: p.src, index: p.index, rot: p.rot, edits: p.edits, forms: state.forms[p.src], ...more }, { pri });
+const partsCache = new Map();
+function partsOf(p) {
+  const k = pageKey(p);
+  if (!partsCache.has(k)) { const job = ask("objects", p); job.catch(() => partsCache.delete(k)); partsCache.set(k, job); if (partsCache.size > 30) partsCache.delete(partsCache.keys().next().value); }
+  return partsCache.get(k);
+}
+const boxStyle = (b) => ({ left: b[0] * zoom + "px", top: b[1] * zoom + "px", width: (b[2] - b[0]) * zoom + "px", height: (b[3] - b[1]) * zoom + "px" });
+const pageNow = (id) => state.pages.find((q) => q.id === id);
+// The numbers of the parts hold as long as the page below the moves stays the same.
+const below = (edits) => JSON.stringify(edits["#"] ? edits["~"] || {} : edits);
+// One more move (or 0: away) on top of what was done to a page.
+function reshape(cur, r, m) {
+  const ops = [...(cur["#"] || [])], base = cur["#"] ? cur["~"] : Object.keys(cur).length ? cur : null, last = ops.at(-1);
+  if (last?.r === r && last.m) { ops.pop(); if (m) m = cat(last.m, m); }
+  if (m) m = m.map((v, i) => +v.toFixed(i < 4 ? 7 : 4));
+  if (!m || m.some((v, i) => Math.abs(v - (i === 0 || i === 3 ? 1 : 0)) > 1e-5)) ops.push({ r, m });
+  return ops.length ? { ...(base ? { "~": base } : {}), "#": ops } : base || {};
+}
+function letGo() {
+  hover = null; for (const n of stack.querySelectorAll(".over,.frame,.lasso")) n.remove();
+  if (thing && !thing.held) { thing.hole?.remove(); thing.up?.remove(); }
+  thing = null;
+}
+function hold(p, q) {
+  letGo(); if (!q) return;
+  thing = { ...q, pid: p.id, base: below(p.edits), key: JSON.stringify(p.edits) };
+  const s = sheets.get(p.id); if (s) drawFrame(p, s);
+  carry(p);
+}
+// Two pictures for moving: the page without the thing, and the thing alone.
+async function carry(p) {
+  const t = thing, pad = 3, W = pw(p), H = ph(p), b = [Math.max(0, t.box[0] - pad), Math.max(0, t.box[1] - pad), Math.min(W, t.box[2] + pad), Math.min(H, t.box[3] + pad)];
+  if (b[2] <= b[0] || b[3] <= b[1]) return;
+  const scale = Math.min(zoom * Math.min(2, devicePixelRatio || 1), Math.sqrt(MAXPX / ((b[2] - b[0]) * (b[3] - b[1])))), clip = [Math.floor(b[0] * scale), Math.floor(b[1] * scale), Math.ceil(b[2] * scale), Math.ceil(b[3] * scale)];
+  const make = (r, cls) => { const x = clip[0] / scale * zoom, y = clip[1] / scale * zoom, n = el("canvas", { class: cls, style: { left: x + "px", top: y + "px", width: r.width / scale * zoom + "px", height: r.height / scale * zoom + "px", transformOrigin: `${-x}px ${-y}px` } }); put(n, r); return n; };
+  try {
+    const [up, hole] = await Promise.all([ask("lift", p, { r: t.r, scale, clip }), ask("render", { ...p, edits: reshape(p.edits, t.r, 0) }, { scale, clip })]);
+    if (thing !== t || t.held || JSON.stringify(pageNow(p.id)?.edits) !== t.key) return;
+    t.hole?.remove(); t.up?.remove(); t.hole = make(hole, "hole"); t.up = make(up, "up"); t.at = zoom;
+    if (t.M) showMove(p, t.M);
+  } catch (e) { console.warn(e); } // without them only the frame moves
+}
+// The new page is drawn: the carried picture can go.
+function landed(s) { for (const n of s.node.querySelectorAll(".held")) n.remove(); }
+function drawFrame(p, s) {
+  s.node.querySelector(".frame")?.remove();
+  const t = thing; if (!t || t.pid !== p.id || t.M) return;
+  if (t.key !== JSON.stringify(p.edits)) follow(p); // draws it once more when its place is known
+  else if (t.at && t.at !== zoom) { t.hole.remove(); t.up.remove(); t.hole = t.up = null; t.at = 0; carry(p); }
+  if (thing === t) s.node.append(frameNode(t.box));
+}
+function frameNode(b) {
+  const w = b[2] - b[0], h = b[3] - b[1], n = el("div", { class: "frame", style: boxStyle(b) });
+  // Small things keep their middle free to grab: fewer handles, and those a little outside.
+  const W = w * zoom, H = h * zoom, flat = H < 6, thin = W < 6, out = Math.min(W, H) < 30 ? 6 : 0;
+  for (const y of [0, 0.5, 1]) for (const x of [0, 0.5, 1]) {
+    const mx = x === 0.5, my = y === 0.5;
+    if (flat && thin ? !(x === 1 && y === 1) : flat ? !my || mx : thin ? !mx || my : (mx && my) || ((mx || my) && Math.min(W, H) < 40)) continue;
+    const d = el("i", { style: { left: `calc(${x * 100}% + ${(x - 0.5) * 2 * out}px)`, top: `calc(${y * 100}% + ${(y - 0.5) * 2 * out}px)`, cursor: x === 0.5 ? "ns-resize" : y === 0.5 ? "ew-resize" : x === y ? "nwse-resize" : "nesw-resize" } }); d.dataset.h = x + " " + y; n.append(d);
+  }
+  return n;
+}
+// After a change or an undo: the same parts, where they are now.
+async function follow(p) {
+  const t = thing, key = JSON.stringify(p.edits); t.key = key;
+  if (t.base !== below(p.edits)) return letGo();
+  if (!t.held) { t.hole?.remove(); t.up?.remove(); } t.hole = t.up = null; t.at = 0;
+  const q = await ask("boxOf", p, { r: t.r }).catch(() => null);
+  if (thing !== t || t.key !== key) return;
+  if (!q) return letGo();
+  Object.assign(t, q, { held: false });
+  const s = sheets.get(p.id); if (s) drawFrame(p, s);
+  if (!drag) carry(p);
+}
+function showMove(p, M) {
+  const s = sheets.get(p.id), t = thing; if (!s || !t) return;
+  t.M = M;
+  const f = s.node.querySelector(".frame"); if (f) Object.assign(f.style, boxStyle(reachOf(M, t.box)));
+  if (!t.up) return;
+  if (!t.up.isConnected) s.node.append(t.hole, t.up);
+  t.up.style.transform = `matrix(${M.slice(0, 4).join()},${M[4] * zoom},${M[5] * zoom})`;
+}
+// Puts the move into the page. M is as seen on the screen; the page keeps it as if it weren't turned.
+function moveThing(M) {
+  const t = thing, p = pageNow(t.pid);
+  const edits = reshape(p.edits, t.r, cat(cat(t.turn, M), inv(t.turn)));
+  t.M = null; t.box = reachOf(M, t.box);
+  if (t.up?.isConnected) { t.held = true; for (const n of [t.hole, t.up]) n.classList.add("held"); }
+  setPage(t.pid, () => ({ edits }));
+}
+function removeThing() { const t = thing; closePop(); letGo(); setPage(t.pid, (p) => ({ edits: reshape(p.edits, t.r, 0) })); }
+function nudge(dx, dy) {
+  closePop(); const t = thing, again = Date.now() - lastNudge < 900 && t.nudged === past.length;
+  moveThing(keepNear(pageNow(t.pid), t.box, dx, dy));
+  if (again) past.pop(); // a row of arrow presses is one step to undo
+  lastNudge = Date.now(); t.nudged = past.length;
+}
+// A corner of it always stays on the page, so it can't get lost.
+function keepNear(p, b, dx, dy) {
+  const k = (lo, hi, size, d) => { const m = Math.min(12, hi - lo); return Math.max(m - hi, Math.min(size - m - lo, d)); };
+  return [1, 0, 0, 1, k(b[0], b[2], pw(p), dx), k(b[1], b[3], ph(p), dy)];
+}
+function thingPop() {
+  const t = thing; if (!t) return;
+  const p = pageNow(t.pid), kids = [el("small", {}, KINDS[t.kind] || "Drawing")], b = t.box, cx = (b[0] + b[2]) / 2, cy = (b[1] + b[3]) / 2;
+  if (!t.note) kids.push(btn("Turn", () => { closePop(); moveThing([0, 1, -1, 0, cx + cy, cy - cx]); thingPop(); }));
+  kids.push(btn("Delete", removeThing, "danger"));
+  openPop(p, b[0], b[1], b[3] - b[1], el("div", { class: "pop" }, ...kids));
+}
+const within = (b, x, y, d = 0) => x >= b[0] - d && x <= b[2] + d && y >= b[1] - d && y <= b[3] + d;
+function grab(e, p, sheet, x, y) {
+  const mine = thing?.pid === p.id ? thing : null, h = mine && e.target.dataset?.h, add = e.shiftKey || e.ctrlKey || e.metaKey;
+  const deep = e.timeStamp - lastDown.t < 450 && Math.hypot(e.clientX - lastDown.x, e.clientY - lastDown.y) < 6;
+  lastDown = { t: e.timeStamp, x: e.clientX, y: e.clientY };
+  if (thing && !mine) letGo();
+  hover = null; sheet.querySelector(".over")?.remove();
+  let how = h ? "size" : mine && !add && within(mine.box, x, y, 3 / zoom) ? "move" : "", down = true, moved = false, last = e, box = null, M = null;
+  drag = true;
+  const spot = (ev) => { const r = sheet.getBoundingClientRect(); return [(ev.clientX - r.left) / zoom, (ev.clientY - r.top) / zoom]; };
+  const look = (more) => ask("pick", p, { x, y, tol: 4 / zoom, ...more }, -1).catch((er) => { toast(plain(er), "bad"); return null; });
+  const move = (ev) => {
+    last = ev;
+    const [qx, qy] = spot(ev), dx = qx - x, dy = qy - y;
+    if (!how || (!moved && Math.hypot(dx, dy) * zoom < 3)) return;
+    moved = true;
+    if (how === "box") {
+      box = [Math.min(x, qx), Math.min(y, qy), Math.max(x, qx), Math.max(y, qy)];
+      const n = sheet.querySelector(".lasso") || el("div", { class: "lasso" }); if (!n.isConnected) sheet.append(n);
+      return Object.assign(n.style, boxStyle(box));
+    }
+    const b = thing.box, w = b[2] - b[0], t = b[3] - b[1];
+    if (how === "move") M = keepNear(p, b, ev.shiftKey && Math.abs(dx) < Math.abs(dy) ? 0 : dx, ev.shiftKey && Math.abs(dx) >= Math.abs(dy) ? 0 : dy);
+    else {
+      const [hx, hy] = h.split(" ").map(Number), one = (at, size, d) => (at === 0.5 || size < 0.5 ? 1 : Math.max(Math.min(1, 4 / size), (size + (at ? d : -d)) / size));
+      let sx = one(hx, w, dx), sy = one(hy, t, dy);
+      // A corner keeps the shape; with Shift it stretches freely.
+      if (hx !== 0.5 && hy !== 0.5 && !ev.shiftKey) sx = sy = w < 0.5 ? sy : t < 0.5 ? sx : (sx * w * w + sy * t * t) / (w * w + t * t);
+      const ax = hx ? b[0] : b[2], ay = hy ? b[1] : b[3];
+      M = [sx, 0, 0, sy, ax * (1 - sx), ay * (1 - sy)];
+    }
+    showMove(p, M);
+  };
+  const up = async (ev) => {
+    if (!down) return;
+    last = ev; down = false; drag = null;
+    removeEventListener("pointermove", move); removeEventListener("pointerup", up); removeEventListener("pointercancel", up);
+    sheet.querySelector(".lasso")?.remove();
+    if (ev.type === "pointercancel") { if (thing?.M) { thing.M = null; thing.hole?.remove(); thing.up?.remove(); drawLayers(); } return; }
+    if (how === "box" && moved) { const q = await ask("pickIn", p, { box }).catch(() => null); if (mode !== "objects" || drag) return; hold(p, q); return thingPop(); }
+    if ((how === "move" || how === "size") && moved) { moveThing(M); return thingPop(); }
+    // A click inside the frame can mean something smaller in there, and a double click one single part.
+    if (how === "move" && mine) { const q = await look({ deep }); if (mode !== "objects" || drag || thing !== mine) return; if (q && q.r !== mine.r) hold(p, q); }
+    if (how) thingPop();
+  };
+  const far = () => Math.hypot(last.clientX - e.clientX, last.clientY - e.clientY) >= 3;
+  addEventListener("pointermove", move); addEventListener("pointerup", up); addEventListener("pointercancel", up);
+  if (how) return;
+  look({}).then(async (q) => {
+    if (mode !== "objects" || pageNow(p.id) !== p) return;
+    if (add && mine && thing === mine) {
+      if (q) {
+        const all = new Set(), more = []; each(mine.r, (i) => all.add(i)); each(q.r, (i) => more.push(i));
+        const off = more.every((i) => all.has(i)); for (const i of more) off ? all.delete(i) : all.add(i);
+        q = all.size ? await ask("boxOf", p, { r: pack(all) }).catch(() => null) : null;
+        if (mode !== "objects" || thing !== mine) return;
+        hold(p, q); if (!down) thingPop();
+      }
+      return;
+    }
+    if (deep && q && !down && !far()) q = (await look({ deep })) || q;
+    if (mode !== "objects" || pageNow(p.id) !== p) return;
+    hold(p, q);
+    if (!down && (!far() || last.type === "pointercancel")) return thingPop();
+    how = q ? "move" : "box"; move(last);
+    if (!down) { down = true; up(last); } // let go before it was known what is there
+  });
+}
+// Shows what a click would take.
+let looking = false, nextLook = null;
+viewer.addEventListener("pointermove", (e) => {
+  if (mode !== "objects" || e.buttons || e.pointerType === "touch") return;
+  nextLook = e; if (looking) return;
+  looking = true;
+  (async () => {
+    while (nextLook) {
+      const ev = nextLook, sh = ev.target.closest?.(".sheet"), p = sh && pageNow(+sh.dataset.page); nextLook = null;
+      const show = (q) => {
+        if (hover?.r === q?.r && hover?.pid === p?.id && (!q || stack.querySelector(".over"))) return;
+        for (const n of stack.querySelectorAll(".over")) n.remove();
+        hover = q && { r: q.r, pid: p.id }; if (q) sh.append(el("div", { class: "over", style: boxStyle(q.box) }));
+      };
+      if (!p || ev.target.closest(".item,.frame,.pop")) { show(null); continue; }
+      const r = sh.getBoundingClientRect(), q = await ask("pick", p, { x: (ev.clientX - r.left) / zoom, y: (ev.clientY - r.top) / zoom, tol: 4 / zoom }).catch(() => null);
+      if (mode !== "objects" || drag || !sh.isConnected || pageNow(p.id) !== p) { hover = null; continue; }
+      show(thing?.pid === p.id && q?.r === thing.r ? null : q);
+    }
+  })().finally(() => { looking = false; });
+});
 
 /* ---------- added text ---------- */
 const meas = document.createElement("canvas").getContext("2d");
@@ -1343,7 +1557,9 @@ viewer.addEventListener("pointerdown", (e) => {
     if (mode === "place" && placing) { e.preventDefault(); return drop(p, x, y); }
     if (drawing()) { e.preventDefault(); viewer.focus({ preventScroll: true }); return startDraw(e, p, sh, x, y); }
     if (mode === "text" && !hadPop) { e.preventDefault(); return textPop(p, x, y); }
+    if (mode === "objects") { e.preventDefault(); viewer.focus({ preventScroll: true }); return grab(e, p, sh, x, y); }
   }
+  if (thing) letGo();
   if (selItem) { selItem = null; drawLayers(); }
 });
 
@@ -2347,6 +2563,12 @@ addEventListener("keydown", (e) => {
     if (k === "escape") return stopDraw();
     if (k === "enter") { e.preventDefault(); return finishDraw(); }
     if (k === "backspace") { e.preventDefault(); return backDraw(); }
+  }
+  if (k === "escape" && thing) { closePop(); return letGo(); }
+  if (thing) {
+    if (k === "delete" || k === "backspace") { e.preventDefault(); return removeThing(); }
+    const d = { arrowleft: [-1, 0], arrowright: [1, 0], arrowup: [0, -1], arrowdown: [0, 1] }[k], n = e.shiftKey ? 10 : 1;
+    if (d) { e.preventDefault(); return nudge(d[0] * n, d[1] * n); }
   }
   if (k === "escape") { if (pop) dropPop(); else if (mode !== "select") setMode(placing ? placing.from : "select"); else if (selItem) { selItem = null; drawLayers(); } return; }
   const f = selItem && findItem(selItem);

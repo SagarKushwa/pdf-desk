@@ -312,3 +312,14 @@ body{height:100dvh}
 .grid{grid-template-columns:repeat(auto-fill,minmax(140px,1fr));padding:12px;gap:10px}
 .toasts{bottom:76px;width:94vw}
 }
+.objects .sheet{cursor:default}
+.objects .ff{pointer-events:none!important}
+.ob{position:absolute;pointer-events:none;border:1px dashed #0b635055;border-radius:2px}
+.over,.lasso{position:absolute;pointer-events:none;z-index:4;border:1.5px solid #0b6350;background:#e8a31722;border-radius:2px}
+.over{margin:-2px;box-sizing:content-box;padding:1px}
+.lasso{border-style:dashed;background:#0b635014}
+.sheet canvas.hole{z-index:3}
+.sheet canvas.up{z-index:4;opacity:.92}
+.sheet canvas.held{opacity:1}
+.frame{position:absolute;z-index:5;cursor:move;touch-action:none;outline:1.5px solid #0b6350;outline-offset:1px}
+.frame i{position:absolute;width:11px;height:11px;margin:-6px 0 0 -6px;background:#0b6350;border:2px solid #fff;border-radius:3px;box-sizing:border-box}
