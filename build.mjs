@@ -9,5 +9,10 @@ const put=(k,v)=>{h=h.replace(k,()=>v)};
 put("/*CSS*/",css);put("/*JS*/",m.outputFiles[0].text.replace(/<\/script/g,"<\\/script"));put("/*WORKER*/",gz(Buffer.from(w.outputFiles[0].contents)));put("/*WASM*/",gz(openStack(fs.readFileSync("node_modules/mupdf/dist/mupdf-wasm.wasm"))));
 // The page may run only its own script and may not talk to any server, so nothing can send a PDF away.
 const own=h.match(/<script type="module">([^]*?)<\/script>/)[1],hash=crypto.createHash("sha256").update(own).digest("base64");
-put("/*CSP*/",`default-src 'none'; script-src 'sha256-${hash}' blob: 'wasm-unsafe-eval'; worker-src blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'`);
-fs.mkdirSync("dist",{recursive:true});fs.writeFileSync("dist/PDF Desk.html",h);fs.writeFileSync("index.html",h);console.log((h.length/1e6).toFixed(1)+" MB");
+put("/*CSP*/",`default-src 'none'; script-src 'sha256-${hash}' blob: 'wasm-unsafe-eval'; worker-src blob: 'self'; manifest-src 'self'; style-src 'unsafe-inline'; img-src data: blob: 'self'; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'`);
+fs.mkdirSync("dist",{recursive:true});fs.writeFileSync("dist/PDF Desk.html",h);fs.writeFileSync("index.html",h);
+// For installing from the website: what the app is called and looks like, and the script that keeps a copy on the computer.
+const NAME=h.match(/<title>(.*?)<\/title>/)[1],about=h.match(/<meta name="description" content="(.*?)"/)[1];
+fs.writeFileSync("manifest.webmanifest",JSON.stringify({id:"./",name:NAME,short_name:NAME,description:about,start_url:"./",scope:"./",display:"standalone",background_color:"#dde4e4",theme_color:"#0b6350",lang:"en",categories:["productivity","utilities"],icons:[{src:"icons/icon-192.png",sizes:"192x192",type:"image/png"},{src:"icons/icon-512.png",sizes:"512x512",type:"image/png"},{src:"icons/maskable-512.png",sizes:"512x512",type:"image/png",purpose:"maskable"}]},null,2)+"\n");
+const page=crypto.createHash("sha256").update(h).digest("hex"),version=JSON.parse(fs.readFileSync("package.json","utf8")).version;
+fs.writeFileSync("sw.js",fs.readFileSync("src/sw.js","utf8").replace("/*VERSION*/",()=>version+"-"+page.slice(0,8)).replace("/*PAGE*/",()=>page));console.log((h.length/1e6).toFixed(1)+" MB");

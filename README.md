@@ -19,6 +19,8 @@ It saves a new copy. Your original is never changed.
 
 Open `index.html` in a current version of Chrome or Edge. It is one file, so you can also download it and use it offline.
 
+On the website, "Install app" on the start screen gives PDF Desk its own window and icon. It then also opens without internet and updates itself.
+
 ## Good to know
 
 - "Erase" removes the words and pictures under the box from the copy you save. Lines and shapes that reach outside the box are only covered with white.
@@ -36,7 +38,7 @@ npm ci
 npm run build
 ```
 
-This writes `index.html` and `dist/PDF Desk.html`. The code is in `src`.
+This writes `index.html`, `dist/PDF Desk.html`, `manifest.webmanifest` and `sw.js`. The code is in `src`.
 
 ## Licence
 

@@ -1,7 +1,7 @@
 import { zipSync } from "fflate";
 import { shapeOps, lengthText } from "./shapes.js";
 
-const VERSION = "1.11";
+const VERSION = "1.12";
 
 /* ================= engine link ================= */
 const $ = (s, r = document) => r.querySelector(s);
@@ -1840,3 +1840,36 @@ addEventListener("beforeunload", (e) => { if (dirty() || (pop?.take && pop.take(
 chrome();
 $("#ver").textContent = `Version ${VERSION}`;
 offerLast();
+
+/* ================= installing from the website ================= */
+// The file on disk has no server behind it, so all of this is only for the website.
+let offer = null, copying = false;
+addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); offer = e; $("#install").hidden = false; });
+addEventListener("appinstalled", () => { offer = null; $("#install").hidden = true; toast("PDF Desk is installed. You can open it from your desktop or Start menu.", "good"); });
+$("#install button").onclick = async () => {
+  const e = offer; if (!e) return;
+  offer = null; $("#install").hidden = true; // the browser lets each offer be used once and makes a new one later
+  try { await e.prompt(); } catch (x) { console.warn(x); }
+};
+if (/^https?:$/.test(location.protocol) && window.top === window) {
+  document.head.append(el("link", { rel: "manifest", href: "manifest.webmanifest" }), el("link", { rel: "apple-touch-icon", href: "icons/maskable-512.png" }));
+  addEventListener("load", keepCopy);
+  if (document.readyState === "complete") keepCopy();
+}
+async function keepCopy() {
+  if (copying || !navigator.serviceWorker) return;
+  copying = true;
+  const idle = () => !state.pages.length && $("#busy").hidden && !$("#dlg").open;
+  let had = !!navigator.serviceWorker.controller, asked = false;
+  // A new version takes over only while nothing is open, so work is never interrupted.
+  navigator.serviceWorker.addEventListener("controllerchange", () => { if (had && asked && idle()) location.reload(); had = true; });
+  const ready = (w) => {
+    if (!navigator.serviceWorker.controller) return;
+    if (idle()) { asked = true; w.postMessage("use-new-version"); } else toast("A new version of PDF Desk is ready. You get it the next time you open the app.", "", 8000);
+  };
+  try {
+    const reg = await navigator.serviceWorker.register("sw.js");
+    if (reg.waiting) ready(reg.waiting);
+    reg.addEventListener("updatefound", () => { const w = reg.installing; w?.addEventListener("statechange", () => { if (w.state === "installed") ready(w); }); });
+  } catch (e) { console.warn(e); }
+}
