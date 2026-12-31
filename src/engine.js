@@ -78,6 +78,45 @@ const hasEdits = (e) => e && Object.keys(e).length > 0;
 
 // The document to read a page from, with its current edits and filled-in fields.
 function currentDoc(src, index, edits, forms) {
+  const doc = pageDoc(src, index, edits, forms), key = doc === src.doc ? "tame" : "tameWork";
+  if (src[key]?.doc !== doc) {
+    src[key] = { doc, done: new Set() };
+    // Reading-order tags aren't needed to draw a page, and damaged ones can send the drawing round in circles.
+    doc.getTrailer().get("Root").delete("StructTreeRoot");
+  }
+  if (!src[key].done.has(index)) { src[key].done.add(index); tame(doc.findPage(index).getInheritable("Resources")); }
+  return doc;
+}
+// A few drawn fonts hold "letters" thousands of times their stated size, used as fills. Drawn as letters they take
+// gigabytes; marked as free drawings (d0 instead of d1) they look the same and are instant.
+function tame(res, seen = new Set()) {
+  if (!res.isDictionary()) return;
+  const F = res.get("Font"), X = res.get("XObject");
+  if (F.isDictionary()) F.forEach((f) => {
+    if (!f.isDictionary() || !f.get("CharProcs").isDictionary() || !f.get("FontMatrix").isArray()) return;
+    const id = f.isIndirect() ? "f" + f.asIndirect() : null;
+    if (id && seen.has(id)) return;
+    seen.add(id);
+    const m = Math.abs(f.get("FontMatrix").get(3).asNumber()), bb = f.get("FontBBox");
+    if (!bb.isArray() || Math.abs(bb.get(3).asNumber() - bb.get(1).asNumber()) * m < 50) return;
+    f.get("CharProcs").forEach((c) => {
+      if (!c.isStream()) return;
+      const b = c.readStream().asUint8Array().slice(), head = String.fromCharCode(...b.subarray(0, 200));
+      const k = head.match(/^\s*(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+d1(?=\s)/);
+      if (!k || Math.max(Math.abs(k[6] - k[4]), Math.abs(k[5] - k[3])) * m < 50) return;
+      const first = `${k[1]} ${k[2]} d0`, out = new Uint8Array(first.length + b.length - k[0].length);
+      for (let i = 0; i < first.length; i++) out[i] = first.charCodeAt(i);
+      out.set(b.subarray(k[0].length), first.length);
+      c.writeStream(out);
+    });
+  });
+  if (X.isDictionary()) X.forEach((x) => {
+    const id = x.isIndirect() ? "x" + x.asIndirect() : null;
+    if (!x.isStream() || (id && seen.has(id))) return;
+    seen.add(id); tame(x.get("Resources"), seen);
+  });
+}
+function pageDoc(src, index, edits, forms) {
   const key = hasEdits(edits) ? JSON.stringify(edits) : "", filled = hasEdits(forms);
   if (!key && !filled) return src.doc;
   // Emptying a field again starts from a clean copy, so the page looks exactly like the original.
@@ -587,7 +626,11 @@ function rulesFor(g, d) {
     else if (Math.abs(a - c) < 0.6 && Math.abs(b - e) > 4) V.push({ u: a, a: Math.min(b, e), b: Math.max(b, e) });
   };
   for (const l of g.lines) add(...l);
-  for (const [x0, y0, x1, y1] of g.images) { add(x0, y0, x1, y0); add(x0, y1, x1, y1); add(x0, y0, x0, y1); add(x1, y0, x1, y1); }
+  for (const [x0, y0, x1, y1] of g.images) {
+    const h = H.length, v = V.length, c = [uv(d, x0, y0), uv(d, x1, y1)], pic = [Math.min(c[0][0], c[1][0]), Math.min(c[0][1], c[1][1]), Math.max(c[0][0], c[1][0]), Math.max(c[0][1], c[1][1])];
+    add(x0, y0, x1, y0); add(x0, y1, x1, y1); add(x0, y0, x0, y1); add(x1, y0, x1, y1);
+    for (const r of [...H.slice(h), ...V.slice(v)]) { r.pic = pic; r.box = [x0, y0, x1, y1]; }
+  }
   return { H, V };
 }
 
@@ -598,7 +641,7 @@ function analyse(src, index) {
   src.flow ||= new Map();
   let A = src.flow.get(index);
   if (A) return A;
-  const page = src.doc.loadPage(index);
+  const page = currentDoc(src, index).loadPage(index);
   const { segs, glyphs } = readSegments(page);
   const graphics = readGraphics(page);
   const b = page.getBounds();
@@ -711,7 +754,11 @@ function rightLimit(p, all, rules, b) {
   const same = all.filter((q) => Math.abs(q.dir[0] - p.dir[0]) + Math.abs(q.dir[1] - p.dir[1]) < 0.01);
   const edge = Math.min(p.u0, ...same.map((q) => q.u0)) - lo;
   let R = Math.max(hi - Math.max(edge, 12), Math.min(hi - 12, Math.max(...same.map((q) => q.u1))));
-  const crosses = (r) => r.a < p.bot - z * 0.3 && r.b > p.top + z * 0.3;
+  // Word saves the glow or shadow of a line of text as a small picture behind it. That picture is not a wall.
+  const glow = (q) => q && q[3] - q[1] < z * 3 && p.lines.some((l) => q[0] > l.u0 - z * 1.2 && q[2] < l.u1 + z * 1.2 && q[1] < l.v - z * 0.4 && q[3] > l.v - z * 0.2 && q[1] > l.v - z * 2.4 && q[3] < l.v + z * 1.8);
+  const beside = rules.V.filter((r) => r.a < p.bot - z * 0.3 && r.b > p.top + z * 0.3);
+  p.glows = [...new Set(beside.filter((r) => glow(r.pic)).map((r) => r.box))];
+  const crosses = (r) => r.a < p.bot - z * 0.3 && r.b > p.top + z * 0.3 && !glow(r.pic);
   const leftRule = Math.max(-1e9, ...rules.V.filter((r) => crosses(r) && r.u <= p.u0 + 1).map((r) => r.u));
   const pad = Math.min(8, Math.max(2, p.u0 - leftRule));
   for (const r of rules.V) if (crosses(r) && r.u > p.u1 - 1) R = Math.min(R, r.u - pad);
@@ -737,7 +784,7 @@ function column(p, all, rules) {
   if (p.centre != null) L = Math.min(p.u0, 2 * p.centre - R);
   else if (n === 1) {
     const near = (q) => Math.abs(q.dir[0] - p.dir[0]) + Math.abs(q.dir[1] - p.dir[1]) < 0.01;
-    const wall = Math.max(-1e9, ...rules.V.filter((r) => r.a < p.bot - z * 0.3 && r.b > p.top + z * 0.3 && r.u <= p.u0 + 1).map((r) => r.u));
+    const wall = Math.max(-1e9, ...rules.V.filter((r) => r.a < p.bot - z * 0.3 && r.b > p.top + z * 0.3 && r.u <= p.u0 + 1 && !p.glows.includes(r.box)).map((r) => r.u));
     const host = all.filter((q) => q !== p && near(q) && q.lines.length > 1 && q.u0 <= p.u0 + 1 && q.u1 >= p.u1 - 1).sort((a, b) => Math.abs(a.top - p.top) - Math.abs(b.top - p.top))[0];
     L = Math.min(p.u0, host && host.u0 > wall ? host.u0 : Math.min(...all.filter(near).filter((q) => q.u0 > wall).map((q) => q.u0)));
     if (wall > -1e9 && host == null && L - wall > z) L = Math.min(p.u0, wall + 5);
@@ -1139,6 +1186,7 @@ function calmFonts(doc, res) {
 }
 function preparePage(doc, obj) {
   const res = obj.getInheritable("Resources");
+  tame(res);
   prepare(doc, obj, res);
   const c = obj.get("Contents"), parts = [];
   if (c.isArray()) c.forEach((s) => { if (s.isStream()) parts.push(s.readStream().asUint8Array().slice()); }); else if (c.isStream()) parts.push(c.readStream().asUint8Array().slice());
@@ -1146,6 +1194,36 @@ function preparePage(doc, obj) {
   let at = 0; for (const b of parts) { all.set(b, at); at += b.length; all[at++] = 10; }
   const now = keepWidths(doc, all, res);
   if (now) obj.put("Contents", doc.addStream(now, {}));
+}
+// The shadow of a line of text goes when the text is changed, or the old words would still show.
+function dropGlows(doc, obj, boxes, inv) {
+  const X = obj.getInheritable("Resources").get("XObject"), c = obj.get("Contents");
+  if (!boxes.length || !X.isDictionary()) return;
+  const parts = [];
+  if (c.isArray()) c.forEach((s) => { if (s.isStream()) parts.push(s.readStream().asUint8Array().slice()); }); else if (c.isStream()) parts.push(c.readStream().asUint8Array().slice());
+  let t = ""; for (const b of parts) { for (let i = 0; i < b.length; i += 8192) t += String.fromCharCode(...b.subarray(i, i + 8192)); t += "\n"; }
+  const want = boxes.map(([x0, y0, x1, y1]) => { const p = [pt(inv, x0, y0), pt(inv, x1, y1)]; return [Math.min(p[0][0], p[1][0]), Math.min(p[0][1], p[1][1]), Math.max(p[0][0], p[1][0]), Math.max(p[0][1], p[1][1])]; });
+  // A shadow fades out to nothing at its border. A button or a label with solid edges stays.
+  const fades = (x) => {
+    if (!x.isStream() || !x.get("SMask").isStream()) return false;
+    let img, mask, pix;
+    try {
+      img = doc.loadImage(x); mask = img.getMask(); if (!mask) return false;
+      pix = mask.toPixmap();
+      const w = pix.getWidth(), h = pix.getHeight(), n = pix.getNumberOfComponents(), s = pix.getStride(), d = pix.getPixels();
+      let sum = 0;
+      for (let i = 0; i < w; i++) sum += d[i * n] + d[(h - 1) * s + i * n];
+      for (let i = 0; i < h; i++) sum += d[i * s] + d[i * s + (w - 1) * n];
+      return sum / (2 * (w + h)) < 16;
+    } catch { return false; } finally { pix?.destroy(); mask?.destroy(); img?.destroy(); }
+  };
+  const N = "(-?[\\d.]+)\\s+";
+  const now = t.replace(new RegExp(`${N.repeat(6)}cm\\s*/([^\\s/<>()[\\]]+)\\s+Do\\b`, "g"), (m, a, b, c2, d, e, f, name) => {
+    [a, b, c2, d, e, f] = [a, b, c2, d, e, f].map(Number);
+    const box = [Math.min(e, e + a), Math.min(f, f + d), Math.max(e, e + a), Math.max(f, f + d)];
+    return !b && !c2 && want.some((q) => q.every((v, i) => Math.abs(v - box[i]) < 0.5)) && fades(X.get(name)) ? "" : m;
+  });
+  if (now !== t) obj.put("Contents", doc.addStream(Uint8Array.from(now, (x) => x.charCodeAt(0)), {}));
 }
 // Writes "0.4 w" as a named setting, which survives the rewriting. Only for pages with outlined letters.
 function keepWidths(doc, b, res) {
@@ -1178,6 +1256,7 @@ function applyEdits(doc, index, edits, src) {
   const annots = obj.get("Annots"), moved = [];
   for (const f of fontRefs.get(doc)?.values() || []) f.used = true;
   preparePage(doc, obj);
+  dropGlows(doc, obj, L.blocks.filter((b) => b.e || Math.abs(b.shift) > 0.01 || b.turn).flatMap((b) => b.p.glows || []), L.A.inv);
   obj.delete("Annots");
   try {
     // Take away the old underlines of text that is about to be written again.

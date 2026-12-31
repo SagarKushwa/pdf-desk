@@ -1,7 +1,7 @@
 import { zipSync } from "fflate";
 import { shapeOps, lengthText } from "./shapes.js";
 
-const VERSION = "1.9";
+const VERSION = "1.10";
 
 /* ================= engine link ================= */
 const $ = (s, r = document) => r.querySelector(s);
@@ -115,7 +115,13 @@ function toast(msg, kind = "", ms) {
   return t;
 }
 function busy(text) { $("#busy").hidden = !text; $("#busyText").textContent = text || ""; }
-const fail = (what) => (e) => { busy(); console.error(e); toast(`${what} ${e.message || e}`, "bad"); };
+const fail = (what) => (e) => { busy(); console.error(e); toast(`${what} ${plain(e)}`, "bad"); };
+// The app's own messages are sentences. Anything else is the engine talking to programmers.
+const plain = (e) => {
+  const m = String(e?.message || e);
+  if (/^[A-Z“].*[.!?]$/s.test(m) && !/Error:|\b(null|undefined)\b/.test(m)) return m;
+  return /malloc|memory|allocation/i.test(m) ? "There was not enough memory. Close other tabs and try again, or work on fewer pages at a time." : `Part of this file is damaged, or uses something PDF Desk does not know. (Detail: ${m.replace(/[.\s]+$/, "").slice(0, 120)}.)`;
+};
 
 function dialog(build) {
   return new Promise((done) => {
