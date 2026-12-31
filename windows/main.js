@@ -1,5 +1,5 @@
 // PDF Desk as a Windows program: its own window around the same page the website uses.
-const { app, BrowserWindow, Menu, dialog, ipcMain, protocol, screen, session, shell } = require("electron");
+const { app, BrowserWindow, Menu, dialog, ipcMain, nativeTheme, protocol, screen, session, shell } = require("electron");
 const fs = require("fs"), path = require("path");
 
 const HOME = "app://pdf-desk/", SOURCE = "https://github.com/SagarKushwa/pdf-desk";
@@ -35,6 +35,8 @@ function start() {
   s.setPermissionCheckHandler((w, what) => may(what));
   // Browsers refuse some folders, such as AppData. Here the person chose the file in Windows' own window, so it counts.
   s.on("file-system-access-restricted", (e, d, done) => done(d.isDirectory ? "deny" : "allow"));
+  try { setLook(JSON.parse(fs.readFileSync(placeFile(), "utf8")).theme); } catch {}
+  nativeTheme.on("updated", () => { for (const w of windows) w.setBackgroundColor(desk()); });
   openWindow(mine);
   if (app.isPackaged) setTimeout(() => update().catch((e) => console.warn("No update:", e.message)), 5000);
 }
@@ -69,6 +71,10 @@ async function update() {
 /* ---------- windows ---------- */
 const waiting = new Map(); // window id -> the PDFs it was opened with
 const placeFile = () => path.join(app.getPath("userData"), "window.json");
+// The theme picked in the page also goes for the title bar and for what shows before the page is drawn.
+const desk = () => (nativeTheme.shouldUseDarkColors ? "#0f1617" : "#dde4e4");
+const setLook = (t) => { nativeTheme.themeSource = t === "light" || t === "dark" ? t : "system"; };
+ipcMain.on("theme", (e, t) => { if (e.senderFrame?.origin === "app://pdf-desk" && !e.senderFrame.parent) setLook(t); });
 function lastPlace() {
   try {
     const p = JSON.parse(fs.readFileSync(placeFile(), "utf8")), a = screen.getDisplayMatching(p).workArea;
@@ -92,14 +98,14 @@ function handOver(files) {
 const windows = new Set(); // the editor's own windows, not the print window
 function openWindow(files) {
   const { max, ...place } = lastPlace();
-  const w = new BrowserWindow({ ...place, minWidth: 480, minHeight: 400, show: false, title: "PDF Desk", backgroundColor: "#dde4e4",
+  const w = new BrowserWindow({ ...place, minWidth: 480, minHeight: 400, show: false, title: "PDF Desk", backgroundColor: desk(),
     webPreferences: { preload: path.join(__dirname, "preload.js"), sandbox: true, contextIsolation: true, nodeIntegration: false, spellcheck: false, devTools: !app.isPackaged } });
   const id = w.webContents.id;
   waiting.set(id, files); windows.add(w); lastUsed = w;
   w.on("focus", () => { lastUsed = w; });
   if (max) w.maximize();
   w.once("ready-to-show", () => { w.show(); w.focus(); });
-  w.on("close", () => { try { fs.writeFileSync(placeFile(), JSON.stringify({ ...w.getNormalBounds(), max: w.isMaximized() })); } catch {} });
+  w.on("close", () => { try { fs.writeFileSync(placeFile(), JSON.stringify({ ...w.getNormalBounds(), max: w.isMaximized(), theme: nativeTheme.themeSource })); } catch {} });
   w.on("closed", () => { waiting.delete(id); windows.delete(w); if (lastUsed === w) lastUsed = null; });
   w.webContents.on("will-prevent-unload", (e) => {
     const go = dialog.showMessageBoxSync(w, { type: "warning", title: "PDF Desk", message: "Close without saving?", detail: "You have changes that haven't been saved.", buttons: ["Keep working", "Close without saving"], defaultId: 0, cancelId: 0, noLink: true });

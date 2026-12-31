@@ -30,6 +30,8 @@ say("second PDF gets a tab", await state()); sh(`import -window root ${O}/tabs.p
 const press = (k) => a.evaluate(({ BrowserWindow }, k) => BrowserWindow.getAllWindows()[0].webContents.sendInputEvent({ type: "keyDown", keyCode: k, modifiers: ["control"] }), k);
 await press("w"); await nap(1000); say("Ctrl+W closes that tab", await state());
 spawn(exe, ["--no-sandbox", "."], { env, stdio: "ignore" }); await nap(2500); say("icon again, same window", await state());
+const look = () => a.evaluate(({ nativeTheme, BrowserWindow }) => nativeTheme.themeSource + " " + BrowserWindow.getAllWindows()[0].getBackgroundColor()), pick = async (n) => { await p.click("#themeBtn"); await nap(300); await p.getByText(n, { exact: true }).first().click(); await nap(500); };
+const looks = [await look()]; await pick("Dark"); looks.push(await look(), await p.evaluate(() => document.documentElement.dataset.theme)); say("theme, then Dark", looks.join(" / "));
 say("outside request", await a.evaluate(({ session }) => session.defaultSession.fetch("https://github.com/").then((r) => "REACHED " + r.status, (e) => e.message)));
 // Unsaved work: close asks first, and after a crash the work is offered again.
 await p.click("#t-edit"); await nap(700); await p.locator(".seg").nth(1).click(); await p.locator(".rich").fill("Unsaved words"); await p.click(".pop .primary"); await nap(1800);
@@ -41,6 +43,6 @@ await a.evaluate(() => { global.answer = 1; }); await closeFirst(); await nap(80
 await a.close().catch(() => {}); await nap(500);
 a = await open([]); p = await a.firstWindow(); watch(p); await nap(2500);
 say("next start offers", (await p.locator(".last").innerText().catch(() => "NOTHING")).replace(/\n+/g, " | "));
-await p.screenshot({ path: O + "/3.png" });
+await p.screenshot({ path: O + "/3.png" }); say("next start looks", await a.evaluate(({ nativeTheme }) => nativeTheme.themeSource));
 say("page moved elsewhere", await p.evaluate(() => { location.href = "https://github.com/"; return new Promise((r) => setTimeout(() => r(location.href), 800)); })); await a.close();
 say("errors", JSON.stringify(errs)); process.exit(0);

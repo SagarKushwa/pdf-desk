@@ -14,3 +14,9 @@ if (location.origin === "app://pdf-desk") contextBridge.executeInMainWorld({
   },
   args: [() => ipcRenderer.invoke("opened-with"), (hand) => { ipcRenderer.on("more-files", () => hand()); }],
 });
+
+// Tells the program which theme is picked, so its title bar matches.
+if (location.origin === "app://pdf-desk") {
+  const tell = () => { let t = null; try { t = JSON.parse(localStorage.getItem("pd-theme")); } catch {} ipcRenderer.send("theme", t); };
+  new MutationObserver(tell).observe(document, { subtree: true, childList: false, attributes: true, attributeFilter: ["data-theme"] });
+}
