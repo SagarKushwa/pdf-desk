@@ -5,7 +5,7 @@ const newDir="x", PORT = 8765, CDP = 9333, SHOTS = path.resolve("shots"); fs.mkd
 const HOME = path.join(process.env.LOCALAPPDATA, "Programs", "pdf-desk"), EXE = path.resolve("dist-diag/win-unpacked/PDF Desk.exe"), DOCS = fs.mkdtempSync(path.join(os.tmpdir(), "pd-"));
 const nap = (t) => new Promise((r) => setTimeout(r, t)); let bad = 0;
 const check = (n, ok, more = "") => { if (!ok) bad++; console.log((ok ? "ok    " : "FAIL  ") + n + (more === "" ? "" : "   " + more)); };
-const ps = (c) => { try { return execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", c], { encoding: "utf8", timeout: 60000 }).trim(); } catch (e) { return "ERR " + (e.stderr || e.message).slice(0, 300); } };
+const ps = (c) => { try { return execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", c], { encoding: "utf8", timeout: 60000 }).trim(); } catch (e) { return "ERR " + (e.stderr || e.message).slice(0, 300); } };
 const until = async (f, ms = 60000) => { for (const end = Date.now() + ms; Date.now() < end; await nap(500)) { try { const v = await f(); if (v) return v; } catch {} } return null; };
 const shot = (n) => { const r = ps(`Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[Windows.Forms.SystemInformation]::VirtualScreen; $i=New-Object Drawing.Bitmap $b.Width,$b.Height; [Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location,[Drawing.Point]::Empty,$b.Size); $i.Save('${path.join(SHOTS, n)}.png')`); if (r) console.log("no picture " + n, r); };
 // Brings the window with this title to the front and types into it, in one go so nothing comes between.
@@ -38,9 +38,8 @@ await p.evaluate(() => { const o = window.showSaveFilePicker; window.showSaveFil
 p.on("console", (m) => console.log("page:", m.text()));
 const docs = ps("[Environment]::GetFolderPath('MyDocuments')"); console.log("docs", docs);
 for (const S of [path.join(docs, "saved.pdf"), path.join(DOCS, "saved.pdf")]) {
-  console.log("==== ", S); await p.click("#saveBtn"); await p.click("dialog .primary"); await nap(3500); console.log(list()); console.log(edits());
-  console.log("set", inside("Save As", `$e=$w.FindAll($T::Descendants,(By $A::AutomationIdProperty '1001')) | Where-Object { $_.Current.ClassName -eq 'Edit' } | Select-Object -First 1; $e.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('${S}'); 'done'`)); console.log(edits());
-  console.log("press", inside("Save As", `$b=$w.FindFirst($T::Children,(By $A::AutomationIdProperty '1')); $b.Current.Name; ${PRESS}; 'done'`)); await nap(3000);
+  console.log("==== ", S); await p.click("#saveBtn"); await p.click("dialog .primary"); await nap(3500);
+  console.log("save:", ps(`& ./check/save.ps1 -File '${S}'`)); await nap(3000);
   console.log(list()); console.log("exists", fs.existsSync(S), fs.existsSync(S) && fs.statSync(S).size, await p.title()); shot("d" + S.length); show("d" + S.length);
   if (/Save As/.test(list())) { console.log("still open"); inside("Save As", `$b=$w.FindFirst($T::Children,(By $A::AutomationIdProperty '2')); ${PRESS}`); await nap(1500); }
 }
