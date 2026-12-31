@@ -2,7 +2,7 @@ import { zipSync } from "fflate";
 import { shapeOps, lengthText } from "./shapes.js";
 import * as C from "./compare.js";
 
-const VERSION = "1.15";
+const VERSION = "1.16";
 
 /* ================= engine link ================= */
 const $ = (s, r = document) => r.querySelector(s);
@@ -93,7 +93,7 @@ function restart(why) {
           running++; worker.postMessage({ id: n, op: "open", args: { name: s.name, bytes, password: s.password, id } });
         });
       }
-    } catch (e) { console.error(e); toast("The PDF engine could not start again. Reload this page. You can then continue where you left off.", "bad"); return; }
+    } catch (e) { console.error(e); toast("The PDF engine could not start again. Reload this page. You can then continue where you left off.", "bad", Infinity); return; }
     finally { restarting = null; }
     waiting.clear(); running = 0; pump();
   })());
@@ -180,7 +180,14 @@ function toast(msg, kind = "", ms) {
   for (const o of [...$("#toasts").children]) if (o.firstChild.textContent === msg) o.remove();
   $("#toasts").append(t);
   while ($("#toasts").children.length > 3) $("#toasts").firstChild.remove();
-  if (kind !== "bad") setTimeout(() => t.remove(), ms || (kind === "good" ? 9000 : 5000));
+  // Every message leaves by itself, after long enough to read it. It waits while the mouse or keyboard is on it, or while this window is out of sight.
+  let left = ms || Math.min(15000, Math.max(kind ? 8000 : 5000, 3000 + msg.length * 65));
+  if (left === Infinity) return t;
+  const tick = setInterval(() => {
+    if (!t.isConnected) return clearInterval(tick);
+    if (document.hidden || t.contains(document.activeElement) || (matchMedia("(hover:hover)").matches && t.matches(":hover"))) return;
+    if ((left -= 250) <= 0) t.remove();
+  }, 250);
   return t;
 }
 function busy(text) {
@@ -283,7 +290,7 @@ async function addFiles(files, { at } = {}) {
       keepSource(r, bytes);
       if (r.fields) await loadFields(r.id);
       added.push(...r.pages.map((p, i) => ({ id: seqId++, src: r.id, index: i, w: p.w, h: p.h, rot: 0, edits: {}, items: [] })));
-      if (r.signed) toast(`${f.name} carries a certificate signature. Any copy you save here will no longer count as certified.`, "bad");
+      if (r.signed) toast(`${f.name} is digitally signed. Copies you save here lose that signature. Your original stays signed.`, "", 10000);
       if (had && r.fields) toast(`${f.name} has form fields. You can fill them in here. In the joined file you save, the answers become plain text.`, "", 8000);
       else if (sources.get(r.id).list?.length) toast("This PDF is a form. Click a field to fill it in, and press Tab for the next one.", "", 8000);
     } catch (e) { fail(`Could not open ${f.name}.`)(e); }

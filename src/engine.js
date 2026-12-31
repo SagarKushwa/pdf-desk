@@ -74,6 +74,22 @@ const ours = (e) => /^[A-Z][^]*[.!?]$/.test(e.message || "");
 
 /* ---------- opening ---------- */
 
+// The form's own flag only says that there is a place to sign. A signed file has a field with a signature in it.
+function isSigned(form) {
+  let left = 20000;
+  const look = (list, sig, depth) => {
+    if (!list.isArray() || depth > 20) return false;
+    for (let i = 0; i < list.length && left-- > 0; i++) {
+      const f = list.get(i);
+      if (!f.isDictionary()) continue;
+      const type = f.get("FT"), own = type.isName() ? type.asName() === "Sig" : sig, v = f.get("V");
+      if (own && v.isDictionary() && v.get("ByteRange").isArray()) return true;
+      if (look(f.get("Kids"), own, depth + 1)) return true;
+    }
+    return false;
+  };
+  return look(form.get("Fields"), false, 0);
+}
 export function open({ name, bytes, password, id }) {
   bytes = new Uint8Array(bytes);
   if (/\.(png|jpe?g)$/i.test(name)) try { bytes = imageToPdf(bytes); } catch (e) {
@@ -108,8 +124,7 @@ export function open({ name, bytes, password, id }) {
   const form = doc.getTrailer().get("Root", "AcroForm");
   let signed = false, fields = false;
   if (form.isDictionary()) {
-    const f = form.get("SigFlags");
-    signed = f.isNumber() && (f.asNumber() & 1) === 1;
+    signed = isSigned(form);
     const list = form.get("Fields");
     fields = list.isArray() && list.length > 0;
   }
