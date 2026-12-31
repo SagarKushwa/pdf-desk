@@ -19,6 +19,8 @@ It saves a new copy. Your original is never changed.
 
 Open `index.html` in a current version of Chrome or Edge. It is one file, so you can also download it and use it offline.
 
+Several PDFs can be open at once, each in its own tab. "Compare" shows two PDFs side by side, or on top of each other, and lists what was added, removed or changed.
+
 On the website, "Install app" on the start screen gives PDF Desk its own window and icon. It then also opens without internet and updates itself. In Windows it also appears under "Open with" when you right-click a PDF.
 
 ## Good to know

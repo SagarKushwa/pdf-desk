@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="/*CSP*/">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="description" content="Edit, sign, fill, mark up, measure, combine and compress PDFs in your browser. Files stay on your computer.">
+<meta name="description" content="Edit, sign, fill, mark up, measure, combine, compare and compress PDFs in your browser. Files stay on your computer.">
 <title>PDF Desk</title>
 <link rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMwYjYzNTAiLz48cGF0aCBkPSJNMTkgMTBoMTdsMTEgMTF2MjVIMTl6IiBmaWxsPSIjZmZmIi8+PHBhdGggZD0iTTM2IDEwdjExaDExeiIgZmlsbD0iI2E5ZDNjNiIvPjxwYXRoIGQ9Ik0yNSAyOGgxNk0yNSAzNWgxMSIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMGI2MzUwIiBzdHJva2Utd2lkdGg9IjMuNTAwIiBzdHJva2UtbGluZWNhcD0icm91bmQiLz48cmVjdCB4PSI5IiB5PSI0NiIgd2lkdGg9IjQ2IiBoZWlnaHQ9IjYiIHJ4PSIzIiBmaWxsPSIjZThhMzE3Ii8+PC9zdmc+">
 <style>/*CSS*/</style>
@@ -27,6 +27,7 @@
   <button class="btn" id="openBtn">Open</button>
   <button class="btn primary" id="saveBtn">Save a copy</button>
 </header>
+<nav class="dtabs" id="tabs" aria-label="Open files" hidden></nav>
 <div class="body">
   <nav class="rail" id="rail" aria-label="Tools"></nav>
   <aside class="thumbs" id="thumbs" aria-label="Page list"></aside>
@@ -37,8 +38,9 @@
       <div class="drop">
         <svg class="logo" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#0b6350"/><path d="M19 10h17l11 11v25H19z" fill="#fff"/><path d="M36 10v11h11z" fill="#a9d3c6"/><path d="M25 28h16M25 35h11" fill="none" stroke="#0b6350" stroke-width="3.500" stroke-linecap="round"/><rect x="9" y="46" width="46" height="6" rx="3" fill="#e8a317"/></svg>
         <h1>Open a PDF to start</h1>
-        <p>Drop files here, or choose them. Pick several to join them into one.</p>
+        <p>Drop files here, or choose them. Pick several to open them in tabs or join them into one.</p>
         <button class="btn primary big" id="startOpen">Choose files</button>
+        <p class="also"><button class="link" id="startCompare" type="button">Compare two PDFs</button></p>
         <div class="install" id="install" hidden><button class="btn" type="button">Install app</button><small>Its own window and icon. Works without internet.</small></div>
         <p class="fine">Everything happens on this computer. Your files are not uploaded, and the original is never changed.</p>
         <p class="fine"><span id="ver"></span> · Free and open source · <a href="https://github.com/SagarKushwa/pdf-desk" target="_blank" rel="noopener">Source code</a></p>
@@ -48,6 +50,10 @@
     <section class="organize" id="organize" hidden>
       <div class="obar" id="obar"></div>
       <div class="grid" id="grid"></div>
+    </section>
+    <section class="compare" id="compare" hidden>
+      <div class="cbar" id="cbar"></div>
+      <div class="cscroll" id="cscroll" tabindex="0"><div id="cwide"></div></div>
     </section>
   </main>
   <aside class="side" id="side" hidden></aside>
@@ -91,6 +97,7 @@
 <symbol id="i-m-dist" viewBox="0 0 24 24"><path d="M4 7v10M20 7v10M4 12h16M7 9l-3 3 3 3M17 9l3 3-3 3"/></symbol>
 <symbol id="i-m-run" viewBox="0 0 24 24"><path d="M4 18 9 7l5 8 6-9"/></symbol>
 <symbol id="i-m-area" viewBox="0 0 24 24"><path d="M4 8 14 4l6 7-4 9H6z"/></symbol>
+<symbol id="i-compare" viewBox="0 0 24 24"><path d="M4 5h6v14H4zM14 5h6v14h-6zM6 9h2M6 12h2M16 9h2M16 15h2"/></symbol>
 <symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
 </defs></svg>
 <script type="module">/*JS*/</script>

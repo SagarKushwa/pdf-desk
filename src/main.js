@@ -1,7 +1,8 @@
 import { zipSync } from "fflate";
 import { shapeOps, lengthText } from "./shapes.js";
+import * as C from "./compare.js";
 
-const VERSION = "1.14";
+const VERSION = "1.15";
 
 /* ================= engine link ================= */
 const $ = (s, r = document) => r.querySelector(s);
@@ -212,12 +213,63 @@ const btn = (label, onclick, cls = "") => el("button", { class: "btn " + cls, ty
 const submit = (form, label, fn) => { form.onsubmit = (e) => { e.preventDefault(); fn(); }; return el("button", { class: "btn primary", type: "submit" }, label); };
 
 /* ================= opening ================= */
-async function openFiles(files, { at } = {}) {
-  if (noEngine) return toast("PDF Desk isn't running here. Open PDF Desk.html in Chrome or Edge.", "bad");
+function usable(files) {
+  if (noEngine) { toast("PDF Desk isn't running here. Open PDF Desk.html in Chrome or Edge.", "bad"); return []; }
   files = [...files];
-  const good = files.filter((f) => /\.(pdf|png|jpe?g)$/i.test(f.name));
-  const skipped = files.length - good.length;
+  const good = files.filter((f) => /\.(pdf|png|jpe?g)$/i.test(f.name)), skipped = files.length - good.length;
   if (skipped) toast(`${plural(skipped, "file")} skipped. PDF Desk opens PDF, PNG and JPG files.`, "bad");
+  return good;
+}
+// Gives the opened file to the engine, asking for a password where one is needed. Null when the person skips it.
+async function openBytes(name, bytes, password) {
+  let wrong = !!password;
+  for (;;) {
+    try {
+      const r = await call("open", { name, bytes, password });
+      sources.set(r.id, { ...r, size: bytes.byteLength, blob: new Blob([bytes]), password });
+      return r;
+    } catch (e) {
+      if (!e.password) throw e;
+      busy();
+      password = await askPassword(name, wrong); wrong = true;
+      if (password == null) return null;
+      busy(`Opening ${name}`);
+    }
+  }
+}
+// Files the person picked or dropped. Each gets its own tab; several can also be joined.
+async function openFiles(files) {
+  const good = usable(files);
+  if (!good.length) return;
+  let join = false;
+  if (good.length > 1) {
+    const pics = good.every((f) => !/pdf$/i.test(f.name));
+    const how = await dialog((f, close) => {
+      const b = [btn("Join into one PDF", () => close("join"), pics ? "primary" : ""), btn("Open in separate tabs", () => close("tabs"), pics ? "" : "primary")];
+      (pics ? b[0] : b[1]).dataset.focus = "";
+      f.append(el("h2", {}, `Open ${good.length} files`), el("p", {}, "Open each file in a tab of its own, or join them all into one PDF?"), actions(btn("Cancel", () => close()), ...(pics ? b.reverse() : b)));
+    });
+    if (!how) return;
+    join = how === "join";
+  }
+  if (join) { if (await freeTab()) await addFiles(good); return; }
+  await openTabs(good);
+}
+async function openTabs(files) {
+  let first = null;
+  const from = tab;
+  for (const f of files) {
+    if (!(await freeTab())) return;
+    await addFiles([f]);
+    if (state.pages.length) first ||= tab;
+  }
+  if (!state.pages.length && first) await closeTab(tab);
+  if (first) await showTab(first);
+  else if (tab !== from) { const t = tab; if (await showTab(from)) await closeTab(t); }
+}
+// Puts files into the tab that is open: as its first pages, or joined to the ones it has.
+async function addFiles(files, { at } = {}) {
+  const good = usable(files);
   if (!good.length) return;
   const had = state.pages.length;
   let added = [];
@@ -225,19 +277,9 @@ async function openFiles(files, { at } = {}) {
     busy(`Opening ${f.name}`);
     try {
       const bytes = await f.arrayBuffer();
-      let r, password, wrong = false;
-      while (!r) {
-        try { r = await call("open", { name: f.name, bytes, password }); }
-        catch (e) {
-          if (!e.password) throw e;
-          busy();
-          password = await askPassword(f.name, wrong); wrong = true;
-          if (password == null) break;
-          busy(`Opening ${f.name}`);
-        }
-      }
+      const r = await openBytes(f.name, bytes);
       if (!r) continue;
-      sources.set(r.id, { ...r, size: bytes.byteLength, blob: new Blob([bytes]), password });
+      tab.srcs.push(r.id);
       keepSource(r, bytes);
       if (r.fields) await loadFields(r.id);
       added.push(...r.pages.map((p, i) => ({ id: seqId++, src: r.id, index: i, w: p.w, h: p.h, rot: 0, edits: {}, items: [] })));
@@ -270,28 +312,95 @@ const askPassword = (name, wrong) => dialog((f, close) => {
     actions(btn("Skip this file", () => close(null)), submit(f, "Unlock", () => close(i.value))));
 });
 let pickTarget = {};
+// target.at: where to add the pages in the open file. Without it the files are opened in tabs.
 function choose(target = {}) { pickTarget = target; $("#pick").value = ""; $("#pick").click(); }
-$("#pick").onchange = (e) => openFiles(e.target.files, pickTarget);
-const mayClose = async () => !dirty() || dialog((f, close) => f.append(el("h2", {}, "Open another file?"), el("p", {}, "You have changes that haven't been saved. Opening another file closes this one."),
-  actions(btn("Keep working", () => close(false)), btn("Close without saving", () => close(true), "danger"))));
-async function openNew() {
-  if (state.pages.length) {
-    if (!(await mayClose())) return;
-    pickTarget = {}; $("#pick").value = "";
-    $("#pick").onchange = (e) => { $("#pick").onchange = (ev) => openFiles(ev.target.files, pickTarget); if (e.target.files.length) { reset(); openFiles(e.target.files); } };
-    $("#pick").click();
-  } else choose();
+$("#pick").onchange = (e) => (pickTarget.at == null ? openFiles(e.target.files) : addFiles(e.target.files, pickTarget));
+
+/* ================= tabs ================= */
+// The open tab lives in the variables above; the others wait in their own object until they are shown.
+let kept = false, sid;
+const tabs = [];
+let tab = null, asking = false;
+function blankTab() {
+  const t = { sid: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), srcs: [], view: "start", zoom: 1, fit: true, current: 0, picked: new Set(), outName: "", past: [], future: [], kept: false, x: 0, y: 0 };
+  t.state = t.savedState = { pages: [], forms: {} };
+  // Held as long as the tab is open, so another window doesn't offer its work as left behind.
+  navigator.locks?.request("pd-" + t.sid, () => new Promise((ok) => { t.unlock = ok; }));
+  tabs.push(t);
+  return t;
 }
-function reset() {
-  for (const id of sources.keys()) call("close", { id });
-  heavy.clear(); sources.clear(); images.clear(); thumbCache.clear(); textCache.clear(); wordCache.clear();
-  state = savedState = { pages: [], forms: {} }; past = []; future = []; picked.clear(); closeFind(); setMode("select"); setView("start"); forget();
+const putAway = () => Object.assign(tab, { sid, kept, state, savedState, past, future, outName, view, zoom, fit, current, picked, x: viewer.scrollLeft, y: view === "organize" ? $("#grid").scrollTop : viewer.scrollTop });
+function takeOut(t) {
+  tab = t;
+  ({ sid, kept, state, savedState, past, future, outName, view, zoom, fit, current, picked } = t);
+}
+const tabDirty = (t) => (t === tab ? dirty() : t.state !== t.savedState && t.state.pages.length > 0);
+const tabName = (t) => (t.cmp ? `${t.cmp.names[0]} / ${t.cmp.names[1]}` : (t === tab ? outName : t.outName) || "New tab");
+const occupied = () => $("#dlg").open || !$("#busy").hidden || asking;
+async function showTab(t) {
+  if (t === tab || !tabs.includes(t)) return t === tab;
+  if (occupied() || !(await settled())) return false;
+  if (mode !== "select") setMode("select");
+  if (!$("#find").hidden) closeFind();
+  clearTimeout(keepTimer); keep();
+  putAway(); selItem = null; live = null;
+  takeOut(t);
+  const { x, y, zoom: z } = t;
+  setView(view);
+  if (view === "organize") $("#grid").scrollTop = y;
+  if (view === "viewer" && Math.abs(z - zoom) < 1e-3) { viewer.scrollTop = y; viewer.scrollLeft = x; paint(); }
+  if (view === "start") offerLast();
+  return true;
+}
+// An empty tab to open something in: this one if nothing is in it.
+async function freeTab() {
+  if (!state.pages.length && !tab.cmp) return true;
+  return showTab(tabs.find((t) => t !== tab && !t.cmp && !t.state.pages.length) || blankTab());
+}
+async function closeTab(t) {
+  if (occupied()) return;
+  if (t === tab && !(await settled())) return;
+  if (tabDirty(t)) {
+    if (!(await showTab(t))) return;
+    const how = await dialog((f, close) => f.append(el("h2", {}, `Close ${outName}?`), el("p", {}, "You have changes that haven't been saved."),
+      actions(btn("Close without saving", () => close("drop"), "danger"), btn("Keep working", () => close()), btn("Save a copy", () => close("save"), "primary"))));
+    if (how === "save") await saveDialog(state.pages, "all");
+    if (!how || (how === "save" && dirty())) return;
+  }
+  if (t.cmp) t.cmp.gone = true;
+  if (t === tab) {
+    const i = tabs.indexOf(t);
+    if (mode !== "select") setMode("select");
+    if (!$("#find").hidden) closeFind();
+    savedState = state; clearTimeout(keepTimer);
+    await showTab(tabs[i + 1] || tabs[i - 1] || blankTab());
+  }
+  tabs.splice(tabs.indexOf(t), 1);
+  for (const id of t.srcs) { sources.delete(id); call("close", { id }); for (const k of heavy.keys()) if (k.startsWith(id + "/")) heavy.delete(k); }
+  forget(t.sid); t.unlock?.();
+  chrome();
+}
+function drawTabs() {
+  const bar = $("#tabs");
+  bar.hidden = tabs.length < 2 && !state.pages.length && !tab.cmp;
+  if (bar.hidden) return;
+  const key = tabs.map((t) => t.sid + tabName(t) + tabDirty(t) + (t === tab)).join("|");
+  if (bar.key === key) return;
+  bar.key = key;
+  bar.replaceChildren(...tabs.map((t) => {
+    const n = tabName(t), d = tabDirty(t);
+    return el("div", { class: "dtab" + (t === tab ? " on" : ""), onauxclick: (e) => { if (e.button === 1) { e.preventDefault(); closeTab(t); } }, onmousedown: (e) => { if (e.button === 1) e.preventDefault(); } },
+      el("button", { class: "name", title: n + (d ? " (not saved)" : ""), "aria-current": t === tab ? "page" : "false", onclick: () => showTab(t) }, t.cmp ? icon("compare") : "", d ? el("i", { "aria-label": "Not saved" }) : "", el("span", {}, n)),
+      el("button", { class: "x", title: "Close this tab", "aria-label": `Close ${n}`, onclick: () => closeTab(t) }, icon("x")));
+  }), el("button", { class: "ib more", title: "New tab", "aria-label": "New tab", onclick: freeTab }, icon("plus")));
+  const on = bar.querySelector(".on"), v = bar.getBoundingClientRect(), k = on.getBoundingClientRect();
+  if (k.left < v.left) bar.scrollLeft -= v.left - k.left; else if (k.right > v.right) bar.scrollLeft += k.right - v.right;
 }
 
 /* ================= views ================= */
 const TOOLS = [
   ["select", "Select", "select"], ["edit", "Edit text", "edit"], ["text", "Add text", "text"], ["date", "Add date", "date"], ["sign", "Sign", "sign"], ["mark", "Mark up", "mark"], ["measure", "Measure", "measure"], null,
-  ["organize", "Pages", "pages"], ["add", "Add files", "add"], ["split", "Split", "split"], ["compress", "Compress", "compress"],
+  ["organize", "Pages", "pages"], ["add", "Add files", "add"], ["split", "Split", "split"], ["compress", "Compress", "compress"], ["compare", "Compare", "compare"],
 ];
 for (const t of TOOLS) $("#rail").append(t ? el("button", { id: "t-" + t[0], onclick: () => tool(t[0]) }, icon(t[2]), t[1]) : el("hr"));
 
@@ -301,6 +410,7 @@ async function tool(name) {
   if (name === "add") return choose({ at: state.pages.length });
   if (name === "split") return splitDialog();
   if (name === "compress") return compressDialog();
+  if (name === "compare") return compareDialog();
   if (view !== "viewer") setView("viewer");
   setMode(name);
 }
@@ -323,31 +433,33 @@ function tip(text, action) {
 }
 function setView(v) {
   view = v;
-  $("#start").hidden = v !== "start"; $("#viewer").hidden = v !== "viewer"; $("#organize").hidden = v !== "organize";
+  $("#start").hidden = v !== "start"; $("#viewer").hidden = v !== "viewer"; $("#organize").hidden = v !== "organize"; $("#compare").hidden = v !== "compare";
   if (v !== "viewer") { closePop(); if (!$("#find").hidden) closeFind(); }
   const c = current;
-  refresh();
+  refresh(); side();
   if (v === "viewer") goTo(c);
+  if (v === "compare") showCompare();
 }
 function chrome() {
   const has = state.pages.length > 0;
   $("#thumbs").hidden = view !== "viewer";
   for (const b of $("#rail").querySelectorAll("button")) {
     const id = b.id.slice(2);
-    b.disabled = !has;
-    const on = id === "organize" ? view === "organize" : view === "viewer" && (mode === id || (mode === "place" && placing?.from === id));
+    b.disabled = !has && id !== "compare";
+    const on = id === "compare" ? view === "compare" : id === "organize" ? view === "organize" : view === "viewer" && (mode === id || (mode === "place" && placing?.from === id));
     b.setAttribute("aria-pressed", on);
   }
   $("#saveBtn").disabled = !has; $("#findBtn").hidden = $("#printBtn").hidden = !has; $("#histBtns").hidden = $("#zoomBtns").hidden = !has;
-  $("#zoomBtns").hidden = view !== "viewer";
+  $("#zoomBtns").hidden = view !== "viewer" && view !== "compare";
   $("#undo").disabled = !past.length; $("#redo").disabled = !future.length;
-  $("#fname").textContent = has ? outName : "No file open";
+  $("#fname").textContent = has ? outName : tab.cmp ? "Compare" : "No file open";
   const size = [...new Set(state.pages.map((p) => p.src))].reduce((t, id) => t + sources.get(id).size, 0);
-  $("#fmeta").textContent = has ? `${view === "viewer" ? `Page ${current + 1} of ${state.pages.length}` : plural(state.pages.length, "page")} · ${mb(size)}${dirty() ? " · not saved" : ""}` : "";
-  document.title = (dirty() ? "• " : "") + (has ? outName + (ownWindow.matches ? "" : " · PDF Desk") : "PDF Desk");
+  $("#fmeta").textContent = has ? `${view === "viewer" ? `Page ${current + 1} of ${state.pages.length}` : plural(state.pages.length, "page")} · ${mb(size)}${dirty() ? " · not saved" : ""}` : tab.cmp ? tabName(tab) : "";
+  drawTabs();
+  document.title = (dirty() ? "• " : "") + (has || tab.cmp ? tabName(tab) + (ownWindow.matches ? "" : " · PDF Desk") : "PDF Desk");
 }
 function refresh() {
-  if (!state.pages.length && view !== "start") view = "start", $("#start").hidden = false, $("#viewer").hidden = $("#organize").hidden = true;
+  if (!state.pages.length && view !== "start" && !tab.cmp) view = "start", $("#start").hidden = false, $("#viewer").hidden = $("#organize").hidden = true;
   current = Math.min(current, Math.max(0, state.pages.length - 1));
   for (const id of picked) if (!state.pages.some((p) => p.id === id)) picked.delete(id);
   if (selItem && !findItem(selItem)) selItem = null;
@@ -481,9 +593,9 @@ function fitWidth() {
   const p = state.pages[current]; if (!p) return;
   zoom = Math.min(1.6, Math.max(0.1, (viewer.clientWidth - GAP * 2 - 14) / pw(p))); layout();
 }
-$("#zin").onclick = () => { fit = false; setZoom(zoom * 1.25); };
-$("#zout").onclick = () => { fit = false; setZoom(zoom / 1.25); };
-$("#zval").onclick = () => { fit = true; const c = current; closePop(); goTo(c); };
+$("#zin").onclick = () => { if (tab.cmp) return zoomCompare(1.25); fit = false; setZoom(zoom * 1.25); };
+$("#zout").onclick = () => { if (tab.cmp) return zoomCompare(0.8); fit = false; setZoom(zoom / 1.25); };
+$("#zval").onclick = () => { if (tab.cmp) return zoomCompare(0); fit = true; const c = current; closePop(); goTo(c); };
 viewer.addEventListener("wheel", (e) => { if (!e.ctrlKey) return; e.preventDefault(); fit = false; setZoom(zoom * Math.exp(-e.deltaY / 300), e.clientX, e.clientY); }, { passive: false });
 let lastWidth = 0;
 new ResizeObserver(() => {
@@ -1169,6 +1281,7 @@ const DATES = [
 ];
 function side() {
   const s = $("#side");
+  if (view === "compare") { s.hidden = false; return compareSide(s); }
   s.hidden = !(view === "viewer" && (mode === "sign" || mode === "date" || mode === "mark" || mode === "measure"));
   if (s.hidden) return;
   if (mode === "mark") return markSide(s);
@@ -1546,24 +1659,25 @@ async function knownLength(pid, it) {
 }
 
 /* ================= picking up after a crash or a closed tab ================= */
-const sid = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-navigator.locks?.request("pd-" + sid, () => new Promise(() => {}));
 const dbase = new Promise((ok, no) => { const r = indexedDB.open("pdf-desk", 1); r.onupgradeneeded = () => r.result.createObjectStore("kv"); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
 dbase.catch(() => {});
 async function db(how, fn) { const t = (await dbase).transaction("kv", how), r = fn(t.objectStore("kv")); return new Promise((ok, no) => { t.oncomplete = () => ok(r?.result); t.onerror = t.onabort = () => no(t.error); }); }
 const span = (id) => IDBKeyRange.bound(id + "/", id + "/\uffff");
-let keepTimer, kept = false;
-function keepSource(r, bytes) { if (!r.locked) db("readwrite", (s) => s.put({ name: r.name, bytes, t: Date.now() }, `${sid}/src/${r.id}`)).catch(console.warn); }
+let keepTimer;
+// The database answers later, when another tab may be open, so everything is looked up before it is asked.
+function keepSource(r, bytes) { const key = `${sid}/src/${r.id}`; if (!r.locked) db("readwrite", (s) => s.put({ name: r.name, bytes, t: Date.now() }, key)).catch(console.warn); }
 function keepSoon() { clearTimeout(keepTimer); keepTimer = setTimeout(keep, 800); }
 async function keep() {
   try {
-    const typing = pop?.take && pop.take();
+    const at = tab, typing = pop?.take && pop.take();
     if (typing && !typing.sure) try { await typing.check(); } catch { return; }
-    const pages = typing ? typing.pages() : state.pages, ids = [...new Set(state.pages.map((p) => p.src))];
-    if (!(dirty() || typing) || ids.some((i) => sources.get(i).locked)) { if (kept) { kept = false; await db("readwrite", (s) => s.delete(sid + "/state")); } return; }
+    if (tab !== at) return; // the tab was changed, and that kept it
+    const key = sid + "/state", pages = typing ? typing.pages() : state.pages, ids = [...new Set(state.pages.map((p) => p.src))];
+    if (!(dirty() || typing) || ids.some((i) => sources.get(i).locked)) { if (kept) { kept = false; await db("readwrite", (s) => s.delete(key)); } return; }
     kept = true;
     const keys = new Set(pages.flatMap((p) => p.items.map((i) => i.key)).filter(Boolean));
-    await db("readwrite", (s) => s.put({ t: Date.now(), name: outName, pages, forms: state.forms, images: [...keys].map((k) => [k, images.get(k)]) }, sid + "/state"));
+    const all = { t: Date.now(), name: outName, pages, forms: state.forms, images: [...keys].map((k) => [k, images.get(k)]) };
+    await db("readwrite", (s) => s.put(all, key));
   } catch (e) { console.warn(e); }
 }
 function forget(id = sid) { if (id === sid) { clearTimeout(keepTimer); kept = false; } return db("readwrite", (s) => s.delete(span(id))).catch(console.warn); }
@@ -1574,7 +1688,7 @@ async function leftBehind() {
   const busyTabs = new Set(((await navigator.locks?.query())?.held || []).map((l) => l.name.slice(3)));
   const found = [];
   for (const id of new Set(keys.map((k) => k.split("/")[0]))) {
-    if (id === sid || busyTabs.has(id)) continue;
+    if (id === sid || busyTabs.has(id) || tabs.some((t) => t.sid === id)) continue;
     const st = keys.includes(id + "/state") && (await db("readonly", (s) => s.get(id + "/state")));
     if (!st || Date.now() - st.t > 14 * 864e5) forget(id); else found.push({ id, st });
   }
@@ -1583,12 +1697,14 @@ async function leftBehind() {
 async function offerLast() {
   try {
     const found = await leftBehind();
+    $("#start .last")?.remove();
     if (state.pages.length || !found.length) return;
-    const box = el("div", { class: "last" }, el("h2", {}, "Continue where you left off"), ...found.slice(0, 3).map(({ id, st }) => {
+    const box = el("div", { class: "last" }, el("h2", {}, "Continue where you left off"), ...found.slice(0, 6).map(({ id, st }) => {
       const row = el("div", {}, el("span", {}, el("b", {}, st.name), el("small", {}, `${plural(st.pages.length, "page")}, not saved, ${when(st.t)}`)),
-        btn("Continue", () => bringBack(id, st).catch(fail("Could not bring it back.")), "primary"), btn("Discard", () => { forget(id); row.remove(); if (!box.querySelector("div")) box.remove(); }));
+        btn("Continue", () => bringBack(id, st).catch(fail("Could not bring it back.")), "primary"), btn("Discard", () => { forget(id); row.remove(); offerLast(); }));
       return row;
     }));
+    if (found.length > 1) box.append(el("div", {}, el("span"), btn("Continue all", async () => { for (const { id, st } of found.slice(0, 6)) if (await freeTab()) await bringBack(id, st).catch(fail(`Could not bring ${st.name} back.`)); })));
     $("#start .drop").append(box);
   } catch (e) { console.warn(e); }
 }
@@ -1599,14 +1715,14 @@ async function bringBack(id, st) {
     const f = await db("readonly", (s) => s.get(`${id}/src/${old}`));
     if (!f) throw new Error("The original file is missing.");
     const r = await call("open", { name: f.name, bytes: f.bytes });
-    sources.set(r.id, { ...r, size: f.bytes.byteLength, blob: new Blob([f.bytes]) }); map.set(old, r.id); keepSource(r, f.bytes);
+    sources.set(r.id, { ...r, size: f.bytes.byteLength, blob: new Blob([f.bytes]) }); map.set(old, r.id); tab.srcs.push(r.id); keepSource(r, f.bytes);
     if (r.fields) await loadFields(r.id);
   }
   for (const [k, v] of st.images) images.set(k, v);
   savedState = { pages: [], forms: {} };
   state = { pages: st.pages.map((p) => ({ ...p, id: seqId++, src: map.get(p.src), items: p.items.map((i) => ({ ...i, id: seqId++ })) })), forms: Object.fromEntries(Object.entries(st.forms).filter(([k]) => map.has(+k)).map(([k, v]) => [map.get(+k), Object.fromEntries(Object.entries(v).map(([n, x]) => [/^f:/.test(n) ? n : "f:" + n, x]))])) };
   past = []; future = []; outName = st.name; fit = true; current = 0; $("#start .last")?.remove();
-  busy(); setView("viewer"); await keep(); if (kept) forget(id);
+  busy(); setView("viewer"); await keep(); if (kept) await forget(id);
 }
 
 /* ================= organize ================= */
@@ -1681,8 +1797,10 @@ const cleanName = (s, ext) => (seenOnly(s).trim().slice(0, 150).replace(/[\\/:*?
 async function askWhere(name, ext) {
   if (!window.showSaveFilePicker) return { name };
   const type = ext === "zip" ? { description: "ZIP folder", accept: { "application/zip": [".zip"] } } : { description: "PDF", accept: { "application/pdf": [".pdf"] } };
+  asking = true;
   try { return { handle: await showSaveFilePicker({ suggestedName: name, types: [type] }), name }; }
   catch (e) { if (e.name === "AbortError") return null; return { name }; }
+  finally { asking = false; }
 }
 async function write(where, bytes, type) {
   if (where.handle) {
@@ -1798,8 +1916,305 @@ async function splitDialog() {
   busy();
 }
 
+/* ================= comparing two files ================= */
+// The two files open as sources of their own in a tab of its own, so nothing here can change the person's work.
+async function compareDialog() {
+  if (occupied() || !(await settled())) return;
+  if (noEngine) return usable([]);
+  const opts = [];
+  for (const t of tabs) {
+    const s = t === tab ? { state, past, savedState } : t, ids = [...new Set(s.state.pages.map((p) => p.src))];
+    if (!s.state.pages.length) continue;
+    opts.push({ name: tabName(t), label: tabName(t), t });
+    if (ids.length === 1 && (s.past.length || tabDirty(t))) opts.push({ name: tabName(t) + " (as opened)", label: tabName(t) + ", as it was before your changes", src: ids[0], from: t });
+  }
+  const mine = opts.find((o) => o.t === tab);
+  let b = mine || null, a = opts.find((o) => o.t && o !== b && b) || opts.find((o) => o.from === tab) || null;
+  if (a?.t && b && tabs.indexOf(a.t) > tabs.indexOf(b.t)) [a, b] = [b, a]; // the file opened first counts as the older one
+  const got = await dialog((f, close) => {
+    const err = el("p", { class: "err", role: "alert" }), box = el("div");
+    const file = el("input", { type: "file", accept: ".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg", multiple: true, hidden: true });
+    let forA = true;
+    file.onchange = () => {
+      const add = usable(file.files).slice(0, 2).map((x) => ({ name: x.name.replace(/\.[^.]+$/, ""), label: x.name, file: x }));
+      file.value = ""; if (!add.length) return;
+      opts.push(...add);
+      // Two files at once: the one saved earlier is taken as the older one.
+      if (add.length === 2) { add.sort((x, y) => x.file.lastModified - y.file.lastModified); [a, b] = add; } else if (forA) a = add[0]; else b = add[0];
+      draw();
+    };
+    const row = (label, now, set, first) => {
+      const s = el("select", { "aria-label": label, onchange: () => { set(opts[s.value] || null); err.textContent = ""; } }, el("option", { value: "" }, "Not chosen yet"), ...opts.map((o, i) => el("option", { value: i }, o.label)));
+      s.value = now ? opts.indexOf(now) : "";
+      return el("div", { class: "side2 " + (first ? "old" : "new") }, el("b", {}, label), el("div", {}, s, btn("Choose a file", () => { forA = first; file.click(); })));
+    };
+    const draw = () => box.replaceChildren(row("Older file", a, (v) => { a = v; }, true), row("Newer file", b, (v) => { b = v; }, false), el("button", { class: "link", type: "button", onclick: () => { [a, b] = [b, a]; draw(); } }, "Swap older and newer"));
+    draw();
+    f.append(el("h2", {}, "Compare two PDFs"), el("p", {}, "See what was added, removed or changed from one to the other. Neither file is changed."), box, file, err,
+      actions(btn("Cancel", () => close()), submit(f, "Compare", () => { if (!a || !b) err.textContent = "Choose two files first."; else if (a === b) err.textContent = "Choose two different files."; else close([a, b]); })));
+  });
+  if (got) await compare(got[0], got[1]);
+}
+async function bytesOf(o) {
+  if (o.file) return { bytes: await o.file.arrayBuffer(), name: o.file.name };
+  if (o.src != null) { const s = sources.get(o.src); return { bytes: await s.blob.arrayBuffer(), name: s.name, password: s.password }; }
+  const s = o.t === tab ? { state, past } : o.t, ids = [...new Set(s.state.pages.map((p) => p.src))];
+  if (ids.length === 1 && !s.past.length && !tabDirty(o.t)) return bytesOf({ src: ids[0] });
+  return { bytes: (await call("build", { forms: s.state.forms, pages: forEngine(s.state.pages) }, { pri: 0 })).bytes, name: o.name + ".pdf" };
+}
+async function compare(a, b) {
+  const ids = [], drop = () => { for (const id of ids) { sources.delete(id); call("close", { id }); } };
+  const files = [];
+  try {
+    for (const o of [a, b]) {
+      busy(`Opening ${o.name}`);
+      const { bytes, name, password } = await bytesOf(o), r = await openBytes(name, bytes, password);
+      if (!r) { busy(); return drop(); }
+      ids.push(r.id); files.push(r);
+    }
+  } catch (e) { drop(); return fail("Could not compare these files.")(e); }
+  busy();
+  if (!(await freeTab())) return drop();
+  tab.srcs.push(...ids);
+  const c = (tab.cmp = { names: [a.name, b.name], files, list: [], rows: [], status: "Reading the files", at: null, mode: "side", zoom: 0, x: 0, y: 0 });
+  view = "compare"; setView("compare");
+  analyse(c).catch((e) => { if (c.gone) return; console.error(e); c.status = ""; c.failed = plain(e); if (tab.cmp === c) side(); });
+}
+const LOOK = 24;
+async function analyse(c) {
+  const say = (t) => { c.status = t; if (tab.cmp === c) { const n = $("#cstat"); if (n) n.textContent = t; } };
+  const width = (g, i, n) => { const h = hitBox({ g, i, n }); return { from: h.from, w: h.w }; };
+  const all = c.files[0].pages.length + c.files[1].pages.length, sides = [[], []];
+  let done = 0;
+  c.skipped = 0;
+  for (const [n, f] of c.files.entries()) for (let i = 0; i < f.pages.length; i++) {
+    if (all > 6) say(`Reading page ${++done} of ${all}`);
+    const { lines } = await call("text", { src: f.id, index: i, rot: 0, edits: {}, quick: true }, { pri: 1 }).catch(() => ({ lines: [] }));
+    if (c.gone) return;
+    const p = { ...f.pages[i], words: C.wordsOf(joined(lines), i, width) };
+    if (p.words.length < 12) p.look = await call("render", { src: f.id, index: i, rot: 0, edits: {}, scale: LOOK / Math.max(p.w, p.h) }, { pri: 1 }).then((r) => {
+      const o = new Float32Array(LOOK * LOOK);
+      for (let y = 0; y < Math.min(LOOK, r.height); y++) for (let x = 0; x < Math.min(LOOK, r.width); x++) { const k = (y * r.width + x) * 4; o[y * LOOK + x] = 255 - (r.data[k] + r.data[k + 1] + r.data[k + 2]) / 3; }
+      return o;
+    }).catch(() => null);
+    sides[n].push(p);
+    if (c.gone) return;
+  }
+  say("Comparing the words"); await new Promise((k) => setTimeout(k));
+  const [A, B] = sides, rows = C.pairPages(A, B);
+  C.matchWords(A, B, rows);
+  c.sides = sides; c.rows = rows;
+  const { list } = C.textChanges(A, B, rows);
+  rows.forEach((r, row) => {
+    if (r.b == null) list.push({ kind: "removed", page: true, row, y: -1, title: `Page ${r.a + 1} was removed`, note: r.spill ? "Its text is now on other pages." : "", a: [], b: [] });
+    else if (r.a == null) list.push({ kind: "added", page: true, row, y: -1, title: `Page ${r.b + 1} is new`, note: r.spill ? "Its text comes from other pages." : "", a: [], b: [] });
+    else {
+      if (r.moved) list.push({ kind: "moved", page: true, row, y: -1, title: `Page ${r.a + 1} moved to page ${r.b + 1}`, a: [], b: [] });
+      const p = A[r.a], q = B[r.b];
+      if (Math.abs(p.w - q.w) > 2 || Math.abs(p.h - q.h) > 2) list.push({ kind: "changed", page: true, row, y: -0.5, title: "The page size changed", note: `${inches(p)} before, ${inches(q)} now`, a: [], b: [] });
+    }
+  });
+  const order = () => list.sort((x, y) => x.row - y.row || x.y - y.y);
+  c.list = order();
+  if (tab.cmp === c) { drawCompare(); side(); }
+  for (const [n, r] of rows.entries()) {
+    if (r.a == null || r.b == null) continue;
+    say(`Checking drawings and pictures, ${n + 1} of ${rows.length}`);
+    const p = A[r.a], q = B[r.b], scale = Math.min(2, 1500 / Math.max(p.w, p.h, q.w, q.h));
+    const shot = (f, i) => call("render", { src: f.id, index: i, rot: 0, edits: {}, scale }, { pri: 2 });
+    let P, Q;
+    try { P = await shot(c.files[0], r.a); Q = await shot(c.files[1], r.b); } catch { c.skipped++; continue; }
+    if (c.gone) return;
+    const v = C.lookChanges(P, Q, p.words, q.words, scale);
+    r.shift = v.shift;
+    const add = [];
+    if (v.all) add.push({ kind: "changed", look: true, row: n, y: 0, title: "This page looks different all over", note: "It may be a scan or another drawing. Compare it by eye, or try On top of each other.", a: [], b: [] });
+    if (v.fonts) add.push({ kind: "changed", look: true, row: n, y: 0, title: "The lettering of this page looks different", note: "The words themselves are compared above.", a: [], b: [] });
+    for (const g of C.groupBoxes(v.a, v.b)) add.push({ kind: g.a.length && g.b.length ? "changed" : g.b.length ? "added" : "removed", look: true, row: n, y: Math.min(...[...g.a, ...g.b].map((x) => x[1])),
+      title: `Drawing or picture ${g.a.length && g.b.length ? "changed" : g.b.length ? "added" : "removed"}`, a: g.a.map((box) => ({ page: r.a, box })), b: g.b.map((box) => ({ page: r.b, box })) });
+    for (let i = 0; i < v.odd.length; ) {
+      let e = i + 1; while (e < v.odd.length && v.odd[e].at === v.odd[e - 1].at + 1) e++;
+      const ws = v.odd.slice(i, e); i = e;
+      add.push({ kind: "changed", look: true, row: n, y: ws[0].y, title: `“${short(ws.map((w) => w.t).join(" "), 80)}” looks different`, note: "Same words, but crossed out, marked, or in another colour or style.", a: C.marks(ws), b: C.marks(ws.map((w) => w.mate)) });
+    }
+    // What reads differently but looks the same is no difference.
+    if (v.ghosts.length) { const g = new Set(v.ghosts), was = list.length; for (let i = list.length - 1; i >= 0; i--) if (list[i].words?.every((w) => g.has(w))) { if (c.at === list[i]) c.at = null; list.splice(i, 1); } if (list.length < was && !add.length) { if (tab.cmp === c) { drawMarks(n); side(); } } }
+    if (add.length) { list.push(...add); order(); if (tab.cmp === c) { drawMarks(n); side(); } }
+    await new Promise((k) => setTimeout(k));
+  }
+  c.status = ""; c.done = true;
+  if (tab.cmp === c) side();
+}
+const short = (t, n) => (t.length > n ? t.slice(0, n - 1).trimEnd() + "…" : t);
+const inches = (p) => [p.w, p.h].map((v) => Math.round((v / 72) * 10) / 10).join(" × ") + " in";
+
+function compareSide(s) {
+  const c = tab.cmp; if (!c) return;
+  const y = s.of === c ? s.scrollTop : 0, n = c.list.length;
+  s.of = c;
+  const what = (m) => (m.title ? [el("span", {}, m.title), m.note ? el("small", {}, m.note) : ""] : el("span", {}, m.before ? el("em", {}, short(m.before, 60) + " ") : "", m.was ? el("del", {}, short(m.was, 220)) : "", m.was && m.now ? " " : "", m.now ? el("ins", {}, short(m.now, 220)) : "", m.after ? el("em", {}, " " + short(m.after, 60)) : ""));
+  const kids = [];
+  c.list.slice(0, 500).forEach((m, i) => {
+    const r = c.rows[m.row];
+    if (!i || c.list[i - 1].row !== m.row) kids.push(el("h3", {}, r.b != null ? `Page ${r.b + 1}` : `Page ${r.a + 1} of the older file`));
+    const b = el("button", { class: "chg " + m.kind + (c.at === m ? " on" : ""), onclick: () => goChange(m) }, el("b", {}, { added: "Added", removed: "Removed", changed: "Changed", moved: "Moved" }[m.kind]), ...[what(m)].flat());
+    b.change = m; kids.push(b);
+  });
+  if (n > 500) kids.push(el("p", {}, `Only the first 500 of ${n} differences are listed. All are marked on the pages.`));
+  s.replaceChildren(el("h2", {}, n ? plural(n, "difference") : c.failed ? "Could not compare" : c.done ? "No differences found" : "Comparing"),
+    el("p", { id: "cstat", role: "status" }, c.failed || c.status || (n ? "Words that only moved to another place are not listed." : "The words, drawings and pictures of both files match.")),
+    c.done && c.skipped ? el("p", { class: "warn" }, `${plural(c.skipped, "page")} could not be drawn, so only the words were compared there.`) : "",
+    el("div", { id: "clist" }, ...kids));
+  s.scrollTop = y;
+  countChanges();
+}
+function countChanges() {
+  const c = tab.cmp, i = c.list.indexOf(c.at), t = $("#ccount"); if (!t) return;
+  t.textContent = c.list.length ? (i < 0 ? plural(c.list.length, "difference") : `${i + 1} of ${c.list.length}`) : "";
+  $("#cprev").disabled = $("#cnext").disabled = !c.list.length;
+}
+function stepChange(d) { const c = tab.cmp, n = c.list.length; if (n) goChange(c.list[c.at ? (c.list.indexOf(c.at) + d + n) % n : d > 0 ? 0 : n - 1]); }
+function goChange(m) {
+  const c = tab.cmp, box = $("#cscroll"), r = c.rows[m.row], mark = m.b[0] || m.a[0];
+  c.at = m;
+  for (const b of document.querySelectorAll(".chg")) { b.classList.toggle("on", b.change === m); if (b.change === m) { const o = $("#side"), v = o.getBoundingClientRect(), k = b.getBoundingClientRect(); if (k.top < v.top + 8) o.scrollTop -= v.top + 8 - k.top; else if (k.bottom > v.bottom - 8) o.scrollTop += k.bottom - v.bottom + 8; } }
+  countChanges();
+  const y = r.top + (mark ? CLAB + mark.box[1] * c.scale - box.clientHeight / 3 : 0);
+  if (!mark || y > box.scrollTop + box.clientHeight / 3 || y < box.scrollTop - box.clientHeight / 2 || y < box.scrollTop) box.scrollTop = Math.max(0, y);
+  if (mark) { const x = mark.box[0] * c.scale, w = c.mode === "side" ? box.clientWidth / 2 : box.clientWidth; if (x < box.scrollLeft + 20 || x > box.scrollLeft + w - 80) box.scrollLeft = x - w / 3; }
+  for (const n of document.querySelectorAll(".cm")) n.classList.toggle("on", n.change === m);
+  paintCompare();
+}
+const CLAB = 30, CGAP = 16;
+function showCompare() {
+  const c = tab.cmp, bar = $("#cbar"), way = (m, t) => el("button", { class: "btn", "aria-pressed": c.mode === m, onclick: () => { keepPlace(() => { c.mode = m; }); showCompare(); } }, t);
+  bar.replaceChildren(el("div", { class: "ways", role: "group", "aria-label": "How to show the pages" }, way("side", "Side by side"), way("over", "On top of each other")),
+    el("span", { class: "keyb" }, el("i", { class: "old" }), "Only in the older file", el("i", { class: "new" }), "Only in the newer file"),
+    el("div", { class: "end" }, el("span", { id: "ccount" }), el("button", { class: "ib", id: "cprev", title: "Previous difference (P)", "aria-label": "Previous difference", onclick: () => stepChange(-1) }, icon("up")), el("button", { class: "ib", id: "cnext", title: "Next difference (N)", "aria-label": "Next difference", onclick: () => stepChange(1) }, icon("down"))));
+  drawCompare();
+  const box = $("#cscroll"); box.scrollTop = c.y; box.scrollLeft = c.x;
+  countChanges(); paintCompare();
+}
+function keepPlace(fn) { // keeps the same part of the pages in view when their size changes
+  const c = tab.cmp, box = $("#cscroll"), i = Math.max(0, c.rows.findLastIndex((r) => r.top <= box.scrollTop + 1)), r = c.rows[i], f = r ? (box.scrollTop - r.top) / (r.high || 1) : 0;
+  fn(); layCompare();
+  if (r) c.y = r.top + f * r.high;
+}
+function zoomCompare(k) {
+  const c = tab.cmp, x = $("#cscroll").scrollLeft / c.scale;
+  keepPlace(() => { c.zoom = k ? Math.min(8, Math.max(0.1, c.scale * k)) : 0; });
+  c.x = x * c.scale; showCompare();
+}
+function layCompare() {
+  const c = tab.cmp, box = $("#cscroll"), [A, B] = c.sides || [[], []];
+  const wide = Math.max(1, ...A.map((p) => p.w), ...B.map((p) => p.w)), room = (c.mode === "side" ? (box.clientWidth - CGAP) / 2 : box.clientWidth) - CGAP * 2;
+  c.scale = c.zoom || Math.min(1.6, Math.max(0.05, room / wide));
+  let y = 0;
+  for (const r of c.rows) { r.top = y; r.high = Math.round(Math.max(r.a != null ? A[r.a].h : 0, r.b != null ? B[r.b].h : 0) * c.scale) + CLAB + CGAP; y += r.high; }
+  c.high = y; c.over = Math.max(0, wide * c.scale - room);
+}
+let cnodes = [];
+function drawCompare() {
+  const c = tab.cmp, box = $("#cscroll"), [A, B] = c.sides || [[], []];
+  layCompare();
+  const col = (r, side) => {
+    const i = r[side], p = i == null ? null : (side === "a" ? A : B)[i];
+    return el("div", { class: "ccol" }, el("div", { class: "clab " + (side === "a" ? "old" : "new") }, p ? `${c.names[side === "a" ? 0 : 1]}, page ${i + 1}` : side === "a" ? "Not in the older file" : "Not in the newer file"),
+      p ? page(r, side, p) : el("div", { class: "cnone" }));
+  };
+  const page = (r, side, p) => { const n = el("div", { class: "cpage", style: { width: Math.round(p.w * c.scale) + "px", height: Math.round(p.h * c.scale) + "px" } }, el("canvas"), el("div", { class: "cmarks" })); n.side = side; return n; };
+  cnodes = c.rows.map((r) => {
+    const n = el("div", { class: "crow m-" + c.mode, style: { height: r.high + "px" } });
+    if (c.mode === "side") n.append(col(r, "a"), col(r, "b"));
+    else {
+      const p = r.a != null ? A[r.a] : B[r.b], q = r.b != null ? B[r.b] : p;
+      n.append(el("div", { class: "ccol" }, el("div", { class: "clab" }, r.a != null && r.b != null ? `Page ${r.a + 1} of the older file and page ${r.b + 1} of the newer one` : r.a != null ? `Page ${r.a + 1}, only in the older file` : `Page ${r.b + 1}, only in the newer file`),
+        page(r, "both", { w: Math.max(p.w, q.w), h: Math.max(p.h, q.h) })));
+    }
+    return n;
+  });
+  $("#cwide").style.width = box.clientWidth + c.over + "px";
+  $("#cwide").replaceChildren(el("div", { class: "cin", style: { width: box.clientWidth + "px" } }, ...cnodes));
+  c.rows.forEach((r, i) => drawMarks(i));
+  $("#zval").textContent = Math.round(c.scale * 100) + "%";
+  paintCompare();
+}
+function drawMarks(i) {
+  const c = tab.cmp, r = c.rows[i];
+  for (const pg of cnodes[i]?.querySelectorAll(".cpage") || []) {
+    const out = [];
+    for (const m of c.list) for (const side of pg.side === "both" ? ["a", "b"] : [pg.side]) for (const k of m[side]) if (k.page === r[side]) {
+      const [dx, dy] = pg.side === "both" && side === "b" && r.shift ? r.shift : [0, 0], b = k.box, s = c.scale;
+      const n = el("div", { class: `cm ${side === "a" ? "old" : "new"}${m.look ? " look" : ""}${c.at === m ? " on" : ""}`, title: { added: "Added", removed: "Removed", changed: "Changed", moved: "Moved" }[m.kind], style: { left: (b[0] - dx) * s - 2 + "px", top: (b[1] - dy) * s - 1 + "px", width: (b[2] - b[0]) * s + 4 + "px", height: (b[3] - b[1]) * s + 2 + "px" }, onclick: () => goChange(m) });
+      n.change = m; out.push(n);
+    }
+    pg.lastChild.replaceChildren(...out);
+  }
+}
+// The picture of one page, or of both on top of each other: red is only in the older one, blue only in the newer one.
+async function comparePic(c, r, side, scale, clip, opt) {
+  const get = async (k) => { const f = c.files[k === "a" ? 0 : 1], [dx, dy] = k === "b" && side === "both" && r.shift ? r.shift : [0, 0];
+    const cl = clip || (side === "both" ? [0, 0, clipW, clipH] : null);
+    return r[k] == null ? null : call("render", { src: f.id, index: r[k], rot: 0, edits: {}, scale, clip: cl && cl.map((v, i) => Math.round(v + (i % 2 ? dy : dx) * scale)) }, opt); };
+  if (side !== "both") return get(side);
+  const [A, B] = c.sides, P = r.a != null ? A[r.a] : B[r.b], Q = r.b != null ? B[r.b] : P, clipW = Math.ceil(Math.max(P.w, Q.w) * scale), clipH = Math.ceil(Math.max(P.h, Q.h) * scale);
+  const p = await get("a"), q = await get("b"), z = p || q;
+  if (!z || (r.a != null && !p) || (r.b != null && !q)) return null;
+  const out = new Uint8ClampedArray(z.width * z.height * 4), grey = (s, x, y) => { if (!s || x >= s.width || y >= s.height) return 255; const i = (y * s.width + x) * 4; return s.data[i] * 0.3 + s.data[i + 1] * 0.59 + s.data[i + 2] * 0.11; };
+  for (let y = 0, i = 0; y < z.height; y++) for (let x = 0; x < z.width; x++, i += 4) {
+    const o = grey(p, x, y), n = grey(q, x, y), low = Math.min(o, n);
+    // ink of both: black. Only the older one: red. Only the newer one: blue.
+    const d = o - n; // above 0: more ink in the newer page
+    out[i] = low + (d < 0 ? -d * 0.82 : d * 0.05); out[i + 1] = low + (d < 0 ? -d * 0.12 : d * 0.36); out[i + 2] = low + (d < 0 ? -d * 0.1 : d * 0.85); out[i + 3] = 255;
+  }
+  return { width: z.width, height: z.height, data: out };
+}
+let cdetail;
+function paintCompare() {
+  const c = tab.cmp, box = $("#cscroll");
+  if (view !== "compare" || !c) return;
+  box.style.setProperty("--x", -Math.round(box.scrollLeft) + "px");
+  c.x = box.scrollLeft; c.y = box.scrollTop;
+  const y0 = box.scrollTop, y1 = y0 + box.clientHeight, dpr = Math.min(2, devicePixelRatio || 1);
+  c.rows.forEach((r, i) => {
+    const see = r.top < y1 && r.top + r.high > y0, close = r.top < y1 + box.clientHeight && r.top + r.high > y0 - box.clientHeight;
+    for (const pg of cnodes[i]?.querySelectorAll(".cpage") || []) {
+      if (!close) { if (pg.key) { pg.key = null; pg.firstChild.width = 0; pg.querySelector(".cdet")?.remove(); } continue; }
+      const scale = Math.min(c.scale * dpr, Math.sqrt(MAXPX / ((pg.offsetWidth / c.scale) * (pg.offsetHeight / c.scale)))), key = scale.toFixed(3) + (pg.side === "both" ? r.shift : "");
+      if (pg.key === key) continue;
+      pg.key = key;
+      comparePic(c, r, pg.side, scale, null, { pri: see ? 0 : 2, stale: () => !pg.isConnected || pg.key !== key }).then((v) => { if (v && pg.key === key) put(pg.firstChild, v); }).catch((e) => { if (!pg.querySelector(".heavy")) pg.append(el("div", { class: "heavy" }, el("b", {}, "This page could not be drawn"), el("span", {}, plain(e)))); });
+    }
+  });
+  clearTimeout(cdetail);
+  cdetail = setTimeout(() => { // zoomed far in: the part in view at full sharpness
+    if (tab.cmp !== c) return;
+    const v = box.getBoundingClientRect();
+    for (const [i, r] of c.rows.entries()) for (const pg of cnodes[i]?.querySelectorAll(".cpage") || []) {
+      if (!pg.key) continue;
+      const full = c.scale * dpr, old = pg.querySelector(".cdet");
+      if (full <= Math.sqrt(MAXPX / ((pg.offsetWidth / c.scale) * (pg.offsetHeight / c.scale))) * 1.02) { old?.remove(); continue; }
+      const p = pg.getBoundingClientRect(), h = pg.parentNode.getBoundingClientRect();
+      const k = [Math.max(p.left, h.left, v.left) - p.left, Math.max(p.top, v.top) - p.top, Math.min(p.right, h.right, v.right) - p.left, Math.min(p.bottom, v.bottom) - p.top].map(Math.round);
+      if (k[2] <= k[0] || k[3] <= k[1]) continue;
+      const key = k + "|" + full + r.shift;
+      if (old?.key === key) continue;
+      pg.want = key;
+      comparePic(c, r, pg.side, full, k.map((n) => Math.round(n * dpr)), { pri: 1, stale: () => pg.want !== key || !pg.isConnected }).then((q) => {
+        if (!q || pg.want !== key || !pg.isConnected) return;
+        const n = el("canvas", { class: "cdet", style: { left: k[0] + "px", top: k[1] + "px", width: k[2] - k[0] + "px", height: k[3] - k[1] + "px" } });
+        put(n, q); n.key = key; pg.querySelector(".cdet")?.remove(); pg.firstChild.after(n);
+      }).catch(console.error);
+    }
+  }, 140);
+}
+$("#cscroll").addEventListener("scroll", () => requestAnimationFrame(paintCompare), { passive: true });
+$("#cscroll").addEventListener("wheel", (e) => { if (!e.ctrlKey) return; e.preventDefault(); zoomCompare(Math.exp(-e.deltaY / 300)); }, { passive: false });
+let cwas = 0;
+new ResizeObserver(() => { const w = $("#cscroll").clientWidth; if (view === "compare" && tab.cmp && w && w !== cwas) { cwas = w; keepPlace(() => {}); showCompare(); } }).observe($("#cscroll"));
+
 /* ================= keys, drops, start ================= */
-$("#openBtn").onclick = openNew; $("#startOpen").onclick = () => choose();
+$("#openBtn").onclick = () => choose(); $("#startOpen").onclick = () => choose(); $("#startCompare").onclick = () => tool("compare");
 $("#saveBtn").onclick = () => saveDialog(state.pages, "all");
 $("#findBtn").onclick = openFind; $("#printBtn").onclick = printFile;
 $("#undo").onclick = undo; $("#redo").onclick = redo;
@@ -1808,7 +2223,7 @@ addEventListener("keydown", (e) => {
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName) || document.activeElement?.isContentEditable;
   const c = e.ctrlKey || e.metaKey, k = e.key.toLowerCase();
   if (c && k === "s") { e.preventDefault(); if (state.pages.length) saveDialog(state.pages, "all"); return; }
-  if (c && k === "o") { e.preventDefault(); return openNew(); }
+  if (c && k === "o") { e.preventDefault(); return choose(); }
   if (c && k === "f") { e.preventDefault(); return openFind(); }
   if (c && k === "p") { e.preventDefault(); return printFile(); }
   if (typing) return;
@@ -1817,6 +2232,7 @@ addEventListener("keydown", (e) => {
   if (c && (k === "=" || k === "+")) { e.preventDefault(); return $("#zin").click(); }
   if (c && k === "-") { e.preventDefault(); return $("#zout").click(); }
   if (c && k === "0") { e.preventDefault(); return $("#zval").click(); }
+  if (view === "compare") { if (!c && (k === "n" || k === "p")) stepChange(k === "n" ? 1 : -1); return; }
   if (view === "organize") {
     if (c && k === "a") { e.preventDefault(); picked = new Set(state.pages.map((p) => p.id)); return markCards(); }
     if ((k === "delete" || k === "backspace") && picked.size) { e.preventDefault(); return removePages(); }
@@ -1838,11 +2254,12 @@ addEventListener("keydown", (e) => {
 });
 let depth = 0;
 const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
-addEventListener("dragenter", (e) => { if (hasFiles(e)) { depth++; $("#dropover").hidden = false; $("#dropover").textContent = state.pages.length ? "Drop to add these pages at the end" : "Drop to open"; } });
+addEventListener("dragenter", (e) => { if (hasFiles(e)) { depth++; $("#dropover").hidden = false; $("#dropover").textContent = view === "organize" ? "Drop to add these pages at the end" : "Drop to open"; } });
 addEventListener("dragleave", (e) => { if (hasFiles(e) && --depth <= 0) { depth = 0; $("#dropover").hidden = true; } });
 addEventListener("dragover", (e) => { if (hasFiles(e)) e.preventDefault(); });
-addEventListener("drop", (e) => { if (!hasFiles(e)) return; e.preventDefault(); depth = 0; $("#dropover").hidden = true; if (!$("#dlg").open) openFiles(e.dataTransfer.files); });
-addEventListener("beforeunload", (e) => { if (dirty() || (pop?.take && pop.take())) e.preventDefault(); });
+addEventListener("drop", (e) => { if (!hasFiles(e)) return; e.preventDefault(); depth = 0; $("#dropover").hidden = true; if (!occupied()) (view === "organize" ? addFiles : openFiles)(e.dataTransfer.files); });
+addEventListener("beforeunload", (e) => { if (tabs.some(tabDirty) || (pop?.take && pop.take())) e.preventDefault(); });
+takeOut(blankTab());
 chrome();
 $("#ver").textContent = `Version ${VERSION}`;
 offerLast();
@@ -1850,22 +2267,23 @@ offerLast();
 /* ================= installing from the website ================= */
 // The file on disk has no server behind it, so all of this is only for the website.
 let offer = null, copying = false, launching = 0, turnOf = Promise.resolve();
-// "Open with PDF Desk" in Windows: the browser opens a new window of the installed app and hands it the file.
+// "Open with PDF Desk" in Windows: the browser hands the files to the installed app, and each opens in a tab.
 window.launchQueue?.setConsumer(({ files }) => { if (files?.length) { launching++; turnOf = turnOf.then(() => handed(files)); } });
 async function handed(files) {
   try {
     let got;
     try { got = await Promise.all(files.map((h) => h.getFile())); }
     catch (e) { console.warn(e); return toast(e.name === "NotAllowedError" ? "The browser was not allowed to open that file. Click Choose files and pick it there." : "That file could not be read. It may have been moved or renamed. Click Choose files and pick it there.", "bad"); }
-    if (state.pages.length) { if ($("#dlg").open) return toast("Finish what is open here first, then open the other file again.", "bad"); if ((pop && !(await settled())) || !(await mayClose())) return; reset(); }
-    // This window skips the start screen, so work left on the same file has to be offered here.
+    if (occupied()) toast(`${got.length > 1 ? plural(got.length, "file") : got[0].name} will open when you finish here.`);
+    while (occupied()) await new Promise((k) => setTimeout(k, 250));
+    // This way skips the start screen, so work left on the same file has to be offered here.
     const left = got.length === 1 && (await leftBehind().catch(() => [])).find((x) => x.st.name === got[0].name.replace(/\.[^.]+$/, ""));
     const pick = left && (await dialog((f, close) => f.append(el("h2", {}, "Continue where you left off?"),
       el("p", {}, `You have changes to ${left.st.name} from ${when(left.st.t)} that were never saved.`),
       actions(btn("Discard changes", () => close("discard"), "danger"), btn("Open without them", () => close()), el("button", { class: "btn primary", type: "button", "data-focus": "", onclick: () => close("continue") }, "Continue")))));
-    if (pick === "continue") return await bringBack(left.id, left.st);
+    if (pick === "continue") { if (await freeTab()) await bringBack(left.id, left.st); return; }
     if (pick === "discard") forget(left.id);
-    await openFiles(got);
+    await openTabs(got);
   } catch (e) { fail("Could not open that file.")(e); }
   finally { launching--; }
 }
@@ -1884,7 +2302,7 @@ if (/^https?:$/.test(location.protocol) && window.top === window) {
 async function keepCopy() {
   if (copying || !navigator.serviceWorker) return;
   copying = true;
-  const idle = () => !launching && !state.pages.length && $("#busy").hidden && !$("#dlg").open;
+  const idle = () => !launching && tabs.length === 1 && !state.pages.length && !tab.cmp && $("#busy").hidden && !$("#dlg").open;
   let had = !!navigator.serviceWorker.controller, asked = false;
   // A new version takes over only while nothing is open, so work is never interrupted.
   navigator.serviceWorker.addEventListener("controllerchange", () => { if (had && asked && idle()) location.reload(); had = true; });

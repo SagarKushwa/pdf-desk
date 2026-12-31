@@ -2,7 +2,7 @@
   "id": "./",
   "name": "PDF Desk",
   "short_name": "PDF Desk",
-  "description": "Edit, sign, fill, mark up, measure, combine and compress PDFs in your browser. Files stay on your computer.",
+  "description": "Edit, sign, fill, mark up, measure, combine, compare and compress PDFs in your browser. Files stay on your computer.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
@@ -21,11 +21,11 @@
           ".pdf"
         ]
       },
-      "launch_type": "multiple-clients"
+      "launch_type": "single-client"
     }
   ],
   "launch_handler": {
-    "client_mode": "navigate-new"
+    "client_mode": "focus-existing"
   },
   "icons": [
     {
