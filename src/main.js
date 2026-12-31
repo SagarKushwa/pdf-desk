@@ -1,7 +1,7 @@
 import { zipSync } from "fflate";
 import { shapeOps, lengthText } from "./shapes.js";
 
-const VERSION = "1.13";
+const VERSION = "1.14";
 
 /* ================= engine link ================= */
 const $ = (s, r = document) => r.querySelector(s);
@@ -156,6 +156,7 @@ let zoom = 1, fit = true, current = 0;
 let selItem = null, picked = new Set(), anchorPick = 0;
 let placing = null, seqId = 1, outName = "";
 
+const ownWindow = matchMedia("(display-mode: standalone)"); // the installed app, where the browser itself puts the app name in the title
 const dirty = () => state !== savedState && state.pages.length > 0;
 const turned = (p) => (((p.rot % 360) + 360) % 360) % 180 !== 0;
 const pw = (p) => (turned(p) ? p.h : p.w);
@@ -343,7 +344,7 @@ function chrome() {
   $("#fname").textContent = has ? outName : "No file open";
   const size = [...new Set(state.pages.map((p) => p.src))].reduce((t, id) => t + sources.get(id).size, 0);
   $("#fmeta").textContent = has ? `${view === "viewer" ? `Page ${current + 1} of ${state.pages.length}` : plural(state.pages.length, "page")} · ${mb(size)}${dirty() ? " · not saved" : ""}` : "";
-  document.title = (dirty() ? "• " : "") + (has ? outName + " · PDF Desk" : "PDF Desk");
+  document.title = (dirty() ? "• " : "") + (has ? outName + (ownWindow.matches ? "" : " · PDF Desk") : "PDF Desk");
 }
 function refresh() {
   if (!state.pages.length && view !== "start") view = "start", $("#start").hidden = false, $("#viewer").hidden = $("#organize").hidden = true;
@@ -1566,20 +1567,25 @@ async function keep() {
   } catch (e) { console.warn(e); }
 }
 function forget(id = sid) { if (id === sid) { clearTimeout(keepTimer); kept = false; } return db("readwrite", (s) => s.delete(span(id))).catch(console.warn); }
+const when = (t) => new Date(t).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+// Unsaved work left behind by windows that are no longer open, newest first.
+async function leftBehind() {
+  const keys = await db("readonly", (s) => s.getAllKeys());
+  const busyTabs = new Set(((await navigator.locks?.query())?.held || []).map((l) => l.name.slice(3)));
+  const found = [];
+  for (const id of new Set(keys.map((k) => k.split("/")[0]))) {
+    if (id === sid || busyTabs.has(id)) continue;
+    const st = keys.includes(id + "/state") && (await db("readonly", (s) => s.get(id + "/state")));
+    if (!st || Date.now() - st.t > 14 * 864e5) forget(id); else found.push({ id, st });
+  }
+  return found.sort((a, b) => b.st.t - a.st.t);
+}
 async function offerLast() {
   try {
-    const keys = await db("readonly", (s) => s.getAllKeys());
-    const busyTabs = new Set(((await navigator.locks?.query())?.held || []).map((l) => l.name.slice(3)));
-    const found = [];
-    for (const id of new Set(keys.map((k) => k.split("/")[0]))) {
-      if (id === sid || busyTabs.has(id)) continue;
-      const st = keys.includes(id + "/state") && (await db("readonly", (s) => s.get(id + "/state")));
-      if (!st || Date.now() - st.t > 14 * 864e5) forget(id); else found.push({ id, st });
-    }
+    const found = await leftBehind();
     if (state.pages.length || !found.length) return;
-    found.sort((a, b) => b.st.t - a.st.t);
     const box = el("div", { class: "last" }, el("h2", {}, "Continue where you left off"), ...found.slice(0, 3).map(({ id, st }) => {
-      const row = el("div", {}, el("span", {}, el("b", {}, st.name), el("small", {}, `${plural(st.pages.length, "page")}, not saved, ${new Date(st.t).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}`)),
+      const row = el("div", {}, el("span", {}, el("b", {}, st.name), el("small", {}, `${plural(st.pages.length, "page")}, not saved, ${when(st.t)}`)),
         btn("Continue", () => bringBack(id, st).catch(fail("Could not bring it back.")), "primary"), btn("Discard", () => { forget(id); row.remove(); if (!box.querySelector("div")) box.remove(); }));
       return row;
     }));
@@ -1610,10 +1616,9 @@ function drawBar() {
   $("#obar").replaceChildren(el("span", { class: "n" }, n ? `${plural(n, "page")} selected` : "Click pages to select"),
     act("left", "Turn left", () => turn(-90)), act("right", "Turn right", () => turn(90)),
     act("split", "Extract", extract), act("trash", "Delete", removePages, true, "danger"),
-    el("span", { style: { flex: 1 } }),
-    btn(n === state.pages.length ? "Clear selection" : "Select all", () => { picked = n === state.pages.length ? new Set() : new Set(state.pages.map((p) => p.id)); drawGrid(); }),
+    el("div", { class: "end" }, btn(n === state.pages.length ? "Clear selection" : "Select all", () => { picked = n === state.pages.length ? new Set() : new Set(state.pages.map((p) => p.id)); drawGrid(); }),
     act("add", n ? "Add files after selection" : "Add files", () => { const last = n ? Math.max(...state.pages.map((p, i) => (picked.has(p.id) ? i : -1))) + 1 : state.pages.length; choose({ at: last }); }, false),
-    btn("Done", () => setView("viewer"), "primary"));
+    btn("Done", () => setView("viewer"), "primary")));
 }
 function drawGrid() {
   const many = new Set(state.pages.map((p) => p.src)).size > 1;
@@ -1853,6 +1858,13 @@ async function handed(files) {
     try { got = await Promise.all(files.map((h) => h.getFile())); }
     catch (e) { console.warn(e); return toast(e.name === "NotAllowedError" ? "The browser was not allowed to open that file. Click Choose files and pick it there." : "That file could not be read. It may have been moved or renamed. Click Choose files and pick it there.", "bad"); }
     if (state.pages.length) { if ($("#dlg").open) return toast("Finish what is open here first, then open the other file again.", "bad"); if ((pop && !(await settled())) || !(await mayClose())) return; reset(); }
+    // This window skips the start screen, so work left on the same file has to be offered here.
+    const left = got.length === 1 && (await leftBehind().catch(() => [])).find((x) => x.st.name === got[0].name.replace(/\.[^.]+$/, ""));
+    const pick = left && (await dialog((f, close) => f.append(el("h2", {}, "Continue where you left off?"),
+      el("p", {}, `You have changes to ${left.st.name} from ${when(left.st.t)} that were never saved.`),
+      actions(btn("Discard changes", () => close("discard"), "danger"), btn("Open without them", () => close()), el("button", { class: "btn primary", type: "button", "data-focus": "", onclick: () => close("continue") }, "Continue")))));
+    if (pick === "continue") return await bringBack(left.id, left.st);
+    if (pick === "discard") forget(left.id);
     await openFiles(got);
   } catch (e) { fail("Could not open that file.")(e); }
   finally { launching--; }

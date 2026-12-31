@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-tA+3lUVNjsCX3S/LMuiQZZpu6kSC0odyddCYXIVYmMU=' blob: 'wasm-unsafe-eval'; worker-src blob: 'self'; manifest-src 'self'; style-src 'unsafe-inline'; img-src data: blob: 'self'; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-zlFxa4lXtmGnqCGqw29xPHxHOlSOJa9pQjg8swO9Ef0=' blob: 'wasm-unsafe-eval'; worker-src blob: 'self'; manifest-src 'self'; style-src 'unsafe-inline'; img-src data: blob: 'self'; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="description" content="Edit, sign, fill, mark up, measure, combine and compress PDFs in your browser. Files stay on your computer.">
 <title>PDF Desk</title>
@@ -89,6 +89,8 @@ input[type=text],input[type=number],input[type=password]{border:1px solid #93a5a
 input[type=color]{width:34px;height:30px;padding:2px;border:1px solid #93a5a6;border-radius:5px;background:#fff}
 .organize{flex:1;display:flex;flex-direction:column;min-height:0}
 .obar{display:flex;gap:8px;align-items:center;padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--line);flex-wrap:wrap}
+.obar .end{display:flex;gap:inherit;flex-wrap:wrap;margin-left:auto}
+@media(max-width:1100px){.obar{gap:6px;padding:10px 12px}.obar .btn{padding-left:9px;padding-right:9px}}
 .obar .n{font-weight:600;margin-right:8px;min-width:130px}
 .grid{flex:1;overflow:auto;padding:20px;display:grid;grid-template-columns:repeat(auto-fill,minmax(178px,1fr));gap:18px;align-content:start}
 .card{position:relative;border-radius:8px;padding:12px 10px 8px;text-align:center;cursor:grab;border:2px solid transparent;user-select:none}
@@ -1183,7 +1185,7 @@ function shapeOps(it) {
 }
 
 // src/main.js
-var VERSION = "1.13";
+var VERSION = "1.14";
 var $ = (s, r = document) => r.querySelector(s);
 var el = (tag, props = {}, ...kids) => {
   const n = document.createElement(tag);
@@ -1379,6 +1381,7 @@ var anchorPick = 0;
 var placing = null;
 var seqId = 1;
 var outName = "";
+var ownWindow = matchMedia("(display-mode: standalone)");
 var dirty = () => state !== savedState && state.pages.length > 0;
 var turned = (p) => (p.rot % 360 + 360) % 360 % 180 !== 0;
 var pw = (p) => turned(p) ? p.h : p.w;
@@ -1664,7 +1667,7 @@ function chrome() {
   $("#fname").textContent = has ? outName : "No file open";
   const size = [...new Set(state.pages.map((p) => p.src))].reduce((t, id) => t + sources.get(id).size, 0);
   $("#fmeta").textContent = has ? `${view === "viewer" ? `Page ${current + 1} of ${state.pages.length}` : plural(state.pages.length, "page")} \xB7 ${mb(size)}${dirty() ? " \xB7 not saved" : ""}` : "";
-  document.title = (dirty() ? "\u2022 " : "") + (has ? outName + " \xB7 PDF Desk" : "PDF Desk");
+  document.title = (dirty() ? "\u2022 " : "") + (has ? outName + (ownWindow.matches ? "" : " \xB7 PDF Desk") : "PDF Desk");
 }
 function refresh() {
   if (!state.pages.length && view !== "start") view = "start", $("#start").hidden = false, $("#viewer").hidden = $("#organize").hidden = true;
@@ -3641,24 +3644,28 @@ function forget(id = sid) {
   }
   return db("readwrite", (s) => s.delete(span(id))).catch(console.warn);
 }
+var when = (t) => new Date(t).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+async function leftBehind() {
+  const keys = await db("readonly", (s) => s.getAllKeys());
+  const busyTabs = new Set(((await navigator.locks?.query())?.held || []).map((l) => l.name.slice(3)));
+  const found = [];
+  for (const id of new Set(keys.map((k) => k.split("/")[0]))) {
+    if (id === sid || busyTabs.has(id)) continue;
+    const st = keys.includes(id + "/state") && await db("readonly", (s) => s.get(id + "/state"));
+    if (!st || Date.now() - st.t > 14 * 864e5) forget(id);
+    else found.push({ id, st });
+  }
+  return found.sort((a, b) => b.st.t - a.st.t);
+}
 async function offerLast() {
   try {
-    const keys = await db("readonly", (s) => s.getAllKeys());
-    const busyTabs = new Set(((await navigator.locks?.query())?.held || []).map((l) => l.name.slice(3)));
-    const found = [];
-    for (const id of new Set(keys.map((k) => k.split("/")[0]))) {
-      if (id === sid || busyTabs.has(id)) continue;
-      const st = keys.includes(id + "/state") && await db("readonly", (s) => s.get(id + "/state"));
-      if (!st || Date.now() - st.t > 14 * 864e5) forget(id);
-      else found.push({ id, st });
-    }
+    const found = await leftBehind();
     if (state.pages.length || !found.length) return;
-    found.sort((a, b) => b.st.t - a.st.t);
     const box = el("div", { class: "last" }, el("h2", {}, "Continue where you left off"), ...found.slice(0, 3).map(({ id, st }) => {
       const row = el(
         "div",
         {},
-        el("span", {}, el("b", {}, st.name), el("small", {}, `${plural(st.pages.length, "page")}, not saved, ${new Date(st.t).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}`)),
+        el("span", {}, el("b", {}, st.name), el("small", {}, `${plural(st.pages.length, "page")}, not saved, ${when(st.t)}`)),
         btn("Continue", () => bringBack(id, st).catch(fail("Could not bring it back.")), "primary"),
         btn("Discard", () => {
           forget(id);
@@ -3713,16 +3720,19 @@ function drawBar() {
     act("right", "Turn right", () => turn(90)),
     act("split", "Extract", extract),
     act("trash", "Delete", removePages, true, "danger"),
-    el("span", { style: { flex: 1 } }),
-    btn(n === state.pages.length ? "Clear selection" : "Select all", () => {
-      picked = n === state.pages.length ? /* @__PURE__ */ new Set() : new Set(state.pages.map((p) => p.id));
-      drawGrid();
-    }),
-    act("add", n ? "Add files after selection" : "Add files", () => {
-      const last = n ? Math.max(...state.pages.map((p, i2) => picked.has(p.id) ? i2 : -1)) + 1 : state.pages.length;
-      choose({ at: last });
-    }, false),
-    btn("Done", () => setView("viewer"), "primary")
+    el(
+      "div",
+      { class: "end" },
+      btn(n === state.pages.length ? "Clear selection" : "Select all", () => {
+        picked = n === state.pages.length ? /* @__PURE__ */ new Set() : new Set(state.pages.map((p) => p.id));
+        drawGrid();
+      }),
+      act("add", n ? "Add files after selection" : "Add files", () => {
+        const last = n ? Math.max(...state.pages.map((p, i2) => picked.has(p.id) ? i2 : -1)) + 1 : state.pages.length;
+        choose({ at: last });
+      }, false),
+      btn("Done", () => setView("viewer"), "primary")
+    )
   );
 }
 function drawGrid() {
@@ -4158,6 +4168,14 @@ async function handed(files) {
       if (pop && !await settled() || !await mayClose()) return;
       reset();
     }
+    const left = got.length === 1 && (await leftBehind().catch(() => [])).find((x2) => x2.st.name === got[0].name.replace(/\.[^.]+$/, ""));
+    const pick = left && await dialog((f, close) => f.append(
+      el("h2", {}, "Continue where you left off?"),
+      el("p", {}, `You have changes to ${left.st.name} from ${when(left.st.t)} that were never saved.`),
+      actions(btn("Discard changes", () => close("discard"), "danger"), btn("Open without them", () => close()), el("button", { class: "btn primary", type: "button", "data-focus": "", onclick: () => close("continue") }, "Continue"))
+    ));
+    if (pick === "continue") return await bringBack(left.id, left.st);
+    if (pick === "discard") forget(left.id);
     await openFiles(got);
   } catch (e) {
     fail("Could not open that file.")(e);

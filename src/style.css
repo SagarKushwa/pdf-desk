@@ -80,6 +80,8 @@ input[type=text],input[type=number],input[type=password]{border:1px solid #93a5a
 input[type=color]{width:34px;height:30px;padding:2px;border:1px solid #93a5a6;border-radius:5px;background:#fff}
 .organize{flex:1;display:flex;flex-direction:column;min-height:0}
 .obar{display:flex;gap:8px;align-items:center;padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--line);flex-wrap:wrap}
+.obar .end{display:flex;gap:inherit;flex-wrap:wrap;margin-left:auto}
+@media(max-width:1100px){.obar{gap:6px;padding:10px 12px}.obar .btn{padding-left:9px;padding-right:9px}}
 .obar .n{font-weight:600;margin-right:8px;min-width:130px}
 .grid{flex:1;overflow:auto;padding:20px;display:grid;grid-template-columns:repeat(auto-fill,minmax(178px,1fr));gap:18px;align-content:start}
 .card{position:relative;border-radius:8px;padding:12px 10px 8px;text-align:center;cursor:grab;border:2px solid transparent;user-select:none}
