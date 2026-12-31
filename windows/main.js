@@ -13,10 +13,10 @@ app.setAppUserModelId("io.github.sagarkushwa.pdfdesk");
 
 const filesIn = (args) => args.filter((a) => !a.startsWith("-")).map((a) => path.resolve(a)).filter((f) => { try { return fs.statSync(f).isFile(); } catch { return false; } });
 const mine = filesIn(process.argv.slice(app.isPackaged ? 1 : 2));
-// One program, many windows: opening another PDF hands it to the program already running.
+// One program: opening another PDF hands it to the window already open, which shows it in a new tab.
 if (!app.requestSingleInstanceLock({ files: mine })) app.exit(0);
 else {
-  app.on("second-instance", (e, argv, cwd, data) => app.whenReady().then(() => openWindow(data?.files || [])));
+  app.on("second-instance", (e, argv, cwd, data) => app.whenReady().then(() => handOver(data?.files || [])));
   app.on("window-all-closed", () => app.quit());
   app.whenReady().then(start);
 }
@@ -43,7 +43,7 @@ function start() {
 // so work is never interrupted. It sends nothing about the person or their PDFs.
 const answerFile = () => path.join(app.getPath("userData"), "update.json"); // { version, yes, t }
 function lastAnswer(version) { try { const a = JSON.parse(fs.readFileSync(answerFile(), "utf8")); return a.version === version ? a : null; } catch { return null; } }
-const anyWindow = () => BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0];
+const anyWindow = () => lastUsed || [...windows][0];
 async function update() {
   const { autoUpdater } = require("electron-updater");
   autoUpdater.logger = null;
@@ -77,16 +77,29 @@ function lastPlace() {
     return { x: fit(p.x + step, a.x, a.width - width), y: fit(p.y + step, a.y, a.height - height), width: Math.round(width), height: Math.round(height), max: !!p.max };
   } catch { return { width: 1360, height: 860, max: true }; }
 }
+let lastUsed = null;
+function handOver(files) {
+  const w = lastUsed && !lastUsed.isDestroyed() ? lastUsed : [...windows][0];
+  if (!w) return openWindow(files);
+  if (w.isMinimized()) w.restore();
+  w.show(); w.focus();
+  if (!files.length) return;
+  const id = w.webContents.id;
+  waiting.set(id, [...(waiting.get(id) || []), ...files]);
+  w.webContents.send("more-files"); // a page still starting misses this, and collects them itself when it is ready
+}
+const windows = new Set(); // the editor's own windows, not the print window
 function openWindow(files) {
   const { max, ...place } = lastPlace();
   const w = new BrowserWindow({ ...place, minWidth: 480, minHeight: 400, show: false, title: "PDF Desk", backgroundColor: "#dde4e4",
     webPreferences: { preload: path.join(__dirname, "preload.js"), sandbox: true, contextIsolation: true, nodeIntegration: false, spellcheck: false, devTools: !app.isPackaged } });
   const id = w.webContents.id;
-  waiting.set(id, files);
+  waiting.set(id, files); windows.add(w); lastUsed = w;
+  w.on("focus", () => { lastUsed = w; });
   if (max) w.maximize();
   w.once("ready-to-show", () => { w.show(); w.focus(); });
   w.on("close", () => { try { fs.writeFileSync(placeFile(), JSON.stringify({ ...w.getNormalBounds(), max: w.isMaximized() })); } catch {} });
-  w.on("closed", () => waiting.delete(id));
+  w.on("closed", () => { waiting.delete(id); windows.delete(w); if (lastUsed === w) lastUsed = null; });
   w.webContents.on("will-prevent-unload", (e) => {
     const go = dialog.showMessageBoxSync(w, { type: "warning", title: "PDF Desk", message: "Close without saving?", detail: "You have changes that haven't been saved.", buttons: ["Keep working", "Close without saving"], defaultId: 0, cancelId: 0, noLink: true });
     if (go === 1) e.preventDefault();
@@ -124,7 +137,12 @@ app.on("web-contents-created", (e, c) => {
     const w = BrowserWindow.fromWebContents(c), key = k.key.toLowerCase(), ctrl = k.control && !k.alt && !k.shift;
     if (!w) return;
     if (key === "f11") { ev.preventDefault(); w.setFullScreen(!w.isFullScreen()); }
-    else if (ctrl && key === "w") { ev.preventDefault(); w.close(); }
+    else if (ctrl && key === "w") {
+      ev.preventDefault();
+      // Closes the tab in front, as a browser does, and the window when there is no tab.
+      if (!windows.has(w)) return w.close();
+      c.executeJavaScript(`(() => { if (document.querySelector("dialog[open]")) return true; const x = document.querySelector("#tabs:not([hidden]) .dtab.on .x"); x?.click(); return !!x; })()`).then((tab) => tab || w.close(), () => {});
+    }
     else if (ctrl && key === "n") { ev.preventDefault(); openWindow([]); }
   });
   // The right-click menu a browser would give.

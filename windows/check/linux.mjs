@@ -24,18 +24,21 @@ say("toast / title after saving", [await p.evaluate(() => document.body.innerTex
 await p.click("#printBtn"); await nap(3000); sh(`import -window root ${O}/2.png`);
 say("windows with print open", JSON.stringify(await a.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().map((w) => w.getTitle()))));
 await a.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find((w) => w.getTitle() === "Print").close());
-const second = a.waitForEvent("window"); spawn(exe, ["--no-sandbox", ".", O + "/fields.pdf"], { env, stdio: "ignore" });
-const q = await second; await q.waitForSelector(".sheet", { timeout: 15000 }); await nap(800);
-say("second PDF gets its own window", (await q.title()) + ", first still: " + (await p.title()));
+spawn(exe, ["--no-sandbox", ".", O + "/fields.pdf"], { env, stdio: "ignore" }); await nap(4000);
+const state = async () => (await p.title()) + ", tabs " + (await p.locator("#tabs .dtab").count()) + ", windows " + a.windows().length;
+say("second PDF gets a tab", await state()); sh(`import -window root ${O}/tabs.png`);
+const press = (k) => a.evaluate(({ BrowserWindow }, k) => BrowserWindow.getAllWindows()[0].webContents.sendInputEvent({ type: "keyDown", keyCode: k, modifiers: ["control"] }), k);
+await press("w"); await nap(1000); say("Ctrl+W closes that tab", await state());
+spawn(exe, ["--no-sandbox", "."], { env, stdio: "ignore" }); await nap(2500); say("icon again, same window", await state());
 say("outside request", await a.evaluate(({ session }) => session.defaultSession.fetch("https://github.com/").then((r) => "REACHED " + r.status, (e) => e.message)));
 // Unsaved work: close asks first, and after a crash the work is offered again.
-await a.evaluate(({ BrowserWindow }) => { const w = BrowserWindow.getAllWindows().find((w) => w.getTitle().includes("tract")); w.moveTop(); w.focus(); }); await nap(700); await p.locator(".seg").nth(1).click(); await p.locator(".rich").fill("Unsaved words"); await p.click(".pop .primary"); await nap(1800);
+await p.click("#t-edit"); await nap(700); await p.locator(".seg").nth(1).click(); await p.locator(".rich").fill("Unsaved words"); await p.click(".pop .primary"); await nap(1800);
 await a.evaluate(({ dialog }) => { global.asked = []; global.answer = 0; dialog.showMessageBoxSync = (w, o) => { global.asked.push(o.message); return global.answer; }; });
 const closeFirst = () => a.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows().find((w) => w.getTitle().includes("tract")).close(); });
 await closeFirst(); await nap(800);
 say("close asked, chose keep working", (await a.evaluate(() => global.asked.join())) + " / windows " + a.windows().length);
 await a.evaluate(() => { global.answer = 1; }); await closeFirst(); await nap(800); say("chose close / windows", a.windows().length);
-await a.close(); await nap(500);
+await a.close().catch(() => {}); await nap(500);
 a = await open([]); p = await a.firstWindow(); watch(p); await nap(2500);
 say("next start offers", (await p.locator(".last").innerText().catch(() => "NOTHING")).replace(/\n+/g, " | "));
 await p.screenshot({ path: O + "/3.png" });

@@ -2,14 +2,15 @@
 // The page gets nothing else: no access to the disk and no Electron.
 const { contextBridge, ipcRenderer } = require("electron");
 if (location.origin === "app://pdf-desk") contextBridge.executeInMainWorld({
-  func: (take) => {
+  func: (take, onMore) => {
     const queue = { setConsumer(use) {
-      take().then((files) => { if (files.length) use({ files: files.map((f) => ({ kind: "file", name: f.name, getFile: async () => {
+      const hand = () => take().then((files) => { if (files.length) use({ files: files.map((f) => ({ kind: "file", name: f.name, getFile: async () => {
         if (!f.bytes) throw new Error("The file could not be read.");
         return new File([f.bytes], f.name, { type: "application/pdf", lastModified: f.time });
       } })) }); });
+      onMore(hand); hand();
     } };
     Object.defineProperty(window, "launchQueue", { value: queue, configurable: true });
   },
-  args: [() => ipcRenderer.invoke("opened-with")],
+  args: [() => ipcRenderer.invoke("opened-with"), (hand) => { ipcRenderer.on("more-files", () => hand()); }],
 });

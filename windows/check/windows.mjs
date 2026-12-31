@@ -37,7 +37,7 @@ try {
   check("saves through the Windows save window", await until(() => fs.existsSync(S) && fs.statSync(S).size > 10000, 15000)); await nap(2000); shot("3-saved"); check("nothing left unsaved", !(await p.title()).startsWith("•"), await p.title());
   await p.click("#printBtn"); const pr = await until(() => ps(`Get-Process 'PDF Desk' | Where-Object MainWindowTitle -eq 'Print' | Select-Object -Expand MainWindowTitle`) === "Print", 20000); await nap(2500); shot("4-print"); check("print window", !!pr);
   keys("^p"); await nap(5000); shot("5-print-dialog"); keys("{ESC}"); await nap(1000);
-  spawn(EXE, [G], { detached: true, stdio: "ignore" }).unref(); check("second PDF joins the running program", await until(async () => { for (const c of b.contexts()) for (const q of c.pages()) if (/fields/.test(await q.title())) return true; }, 20000)); shot("6-second");
+  spawn(EXE, [G], { detached: true, stdio: "ignore" }).unref(); check("second PDF opens in a tab of the running window", await until(async () => /fields/.test(await p.title()) && (await p.locator("#tabs .dtab").count()) === 2, 20000), await p.title()); shot("6-second");
   for (let i = 0; i < 6 && running(); i++) { closeAll(); await nap(1500); } check("closes", !running(), "processes " + running());
   // Ended with unsaved work, then the same PDF again.
   p = await start(F); await until(async () => /con tract/.test(await p.title())); await nap(1500); await p.click("#t-text"); await p.mouse.click(m.x + m.width / 2, m.y + 300); await p.keyboard.type("Never saved"); await p.keyboard.press("Control+Enter"); await nap(2500);
