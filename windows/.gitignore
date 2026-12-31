@@ -1,0 +1,5 @@
+app/
+notices/
+dist*/
+shots/
+check/testbuild.json
