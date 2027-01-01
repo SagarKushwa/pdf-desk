@@ -3,7 +3,7 @@ import { shapeOps, lengthText } from "./shapes.js";
 import * as C from "./compare.js";
 import { cat, inv, span as reachOf, pack, each } from "./sums.js";
 
-const VERSION = "1.18";
+const VERSION = "1.19";
 
 /* ================= engine link ================= */
 const $ = (s, r = document) => r.querySelector(s);
@@ -62,8 +62,8 @@ const engineReady = (async () => { parts = await Promise.all([unpack("wjs"), unp
 // Some PDFs hold pages that would take hours to draw, by mistake or on purpose. The engine is then stopped and started
 // again with the same files, and that page is left alone, so the rest of the work goes on.
 const heavy = new Map(); // "source/page" -> times it was given up
-const LIMIT = { render: 40e3, text: 40e3, checkEdit: 60e3, objects: 40e3, pick: 40e3, pickIn: 40e3, boxOf: 40e3, lift: 40e3, checkText: 20e3, fields: 60e3, open: 180e3 };
-const pageOf = (q) => (/^(render|text|checkEdit|objects|pick|pickIn|boxOf|lift)$/.test(q.op) ? q.args.src + "/" + q.args.index : null);
+const LIMIT = { render: 40e3, text: 40e3, checkEdit: 60e3, objects: 40e3, pick: 40e3, pickIn: 40e3, boxOf: 40e3, lift: 40e3, checkTwin: 40e3, checkText: 20e3, fields: 60e3, open: 180e3 };
+const pageOf = (q) => (/^(render|text|checkEdit|objects|pick|pickIn|boxOf|lift|checkTwin)$/.test(q.op) ? q.args.src + "/" + q.args.index : null);
 const STOPPED = { slow: "This page is too complex to work with here. It stays in your file unchanged.", died: "Something in this file broke the PDF engine, so it was started again. Your work is still here.", user: "You stopped it. Nothing was saved and your work is still here." };
 let restarting = null;
 function restart(why) {
@@ -1365,12 +1365,42 @@ function showMove(p, M) {
 // Puts the move into the page. M is as seen on the screen; the page keeps it as if it weren't turned.
 function moveThing(M) {
   const t = thing, p = pageNow(t.pid);
-  const edits = reshape(p.edits, t.r, cat(cat(t.turn, M), inv(t.turn)));
+  const m = cat(cat(t.turn, M), inv(t.turn)), edits = reshape(p.edits, t.r, m);
   t.M = null; t.box = reachOf(M, t.box);
   if (t.up?.isConnected) { t.held = true; for (const n of [t.hole, t.up]) n.classList.add("held"); }
-  setPage(t.pid, () => ({ edits }));
+  commit(state.pages.map((q) => (q.id === t.pid ? { ...q, edits } : onTwin(t, q, m))));
 }
-function removeThing() { const t = thing; closePop(); letGo(); setPage(t.pid, (p) => ({ edits: reshape(p.edits, t.r, 0) })); }
+function removeThing() { const t = thing; closePop(); letGo(); commit(state.pages.map((q) => (q.id === t.pid ? { ...q, edits: reshape(q.edits, t.r, 0) } : onTwin(t, q, 0)))); }
+// The same change for the same thing on another page, if it was asked for.
+function onTwin(t, q, m) { const w = t.twins?.get(q.id); return w && w.base === below(q.edits) ? { ...q, edits: reshape(q.edits, w.r, m) } : q; }
+// Looks for the thing on the other pages. From then on a change happens on all of them.
+async function findTwins() {
+  const t = thing, p = pageNow(t.pid), found = new Map(), others = state.pages.filter((q) => q.id !== p.id), now = state; let like = null;
+  closePop(); busy("Looking at the other pages");
+  try {
+    like = await ask("checkTwin", p, { r: t.r });
+    let n = 0;
+    if (like) for (const q of others) {
+      busy(`Looking at the other pages: ${++n} of ${others.length}`);
+      const r = await ask("checkTwin", q, { like }).catch((e) => { if (e.message === STOPPED.user) throw e; return null; });
+      if (r) found.set(q.id, { r, base: below(q.edits) });
+    }
+  } catch (e) { if (e.message !== STOPPED.user) toast(plain(e), "bad"); return; } finally { busy(); }
+  if (thing !== t || state !== now) return;
+  if (!found.size) { toast("It isn't in the same place on any other page."); return thingPop(); }
+  t.twins = found;
+  if (like.m) commit(state.pages.map((q) => (q.id === p.id ? q : onTwin(t, q, like.m))));
+  toast(`Found on ${plural(found.size, "other page")}. ${like.m ? "They now match this page, and what" : "What"} you do next happens on all ${found.size + 1}.`);
+  thingPop();
+}
+// From a block of text to its words.
+async function editWords(p, x, y) {
+  closePop(); setMode("edit");
+  const { paras } = await textOf(pageNow(p.id), 0).catch(() => ({ paras: [] }));
+  if (mode !== "edit" || pop || pageNow(p.id)?.src !== p.src) return;
+  const off = (g) => Math.max(0, g.x - x, x - g.x - g.width) + Math.max(0, g.y - y, y - g.y - g.height), best = paras.filter((g) => !g.now || g.now.text.trim()).sort((a, b) => off(a) - off(b))[0];
+  if (best && off(best) < 20) editSeg(pageNow(p.id), best);
+}
 function nudge(dx, dy) {
   closePop(); const t = thing, again = Date.now() - lastNudge < 900 && t.nudged === past.length;
   moveThing(keepNear(pageNow(t.pid), t.box, dx, dy));
@@ -1384,10 +1414,17 @@ function keepNear(p, b, dx, dy) {
 }
 function thingPop() {
   const t = thing; if (!t) return;
-  const p = pageNow(t.pid), kids = [el("small", {}, KINDS[t.kind] || "Drawing")], b = t.box, cx = (b[0] + b[2]) / 2, cy = (b[1] + b[3]) / 2;
+  const p = pageNow(t.pid), kids = [el("small", {}, (KINDS[t.kind] || "Drawing") + (t.twins ? ` on ${t.twins.size + 1} pages` : ""))], b = t.box, cx = (b[0] + b[2]) / 2, cy = (b[1] + b[3]) / 2;
+  if (t.kind === "text" && !t.twins) kids.push(btn("Edit text", () => editWords(p, cx, cy)));
   if (!t.note) kids.push(btn("Turn", () => { closePop(); moveThing([0, 1, -1, 0, cx + cy, cy - cx]); thingPop(); }));
-  kids.push(btn("Delete", removeThing, "danger"));
+  if (!t.note && !t.twins && state.pages.length > 1) kids.push(btn("Same on other pages", findTwins));
+  if (t.twins) kids.push(btn("Only this page", () => { t.twins = null; thingPop(); }));
+  kids.push(btn(t.twins ? "Delete on all" : "Delete", removeThing, "danger"));
   openPop(p, b[0], b[1], b[3] - b[1], el("div", { class: "pop" }, ...kids));
+}
+function fieldAt(p, x, y) {
+  const r = ((p.rot % 360) + 360) % 360, [u, v] = r === 90 ? [y, p.h - x] : r === 180 ? [p.w - x, p.h - y] : r === 270 ? [p.w - y, x] : [x, y];
+  return fieldsOn(p).some((f) => within(f.rect, u, v));
 }
 const within = (b, x, y, d = 0) => x >= b[0] - d && x <= b[2] + d && y >= b[1] - d && y <= b[3] + d;
 function grab(e, p, sheet, x, y) {
@@ -1431,9 +1468,14 @@ function grab(e, p, sheet, x, y) {
     if (how === "box" && moved) { const q = await ask("pickIn", p, { box }).catch(() => null); if (mode !== "objects" || drag) return; hold(p, q); return thingPop(); }
     if ((how === "move" || how === "size") && moved) { moveThing(M); return thingPop(); }
     // A click inside the frame can mean something smaller in there, and a double click one single part.
+    if (how === "move" && mine && deep && mine.kind === "text") return editWords(p, x, y);
     if (how === "move" && mine) { const q = await look({ deep }); if (mode !== "objects" || drag || thing !== mine) return; if (q && q.r !== mine.r) hold(p, q); }
+    fixed(how === "move");
+    // Text that was picked while the button was still down.
+    if (how === "move" && deep && thing?.kind === "text") return editWords(p, x, y);
     if (how) thingPop();
   };
+  const fixed = (q) => { if (fieldAt(p, x, y)) toast(q ? "The form field here can't be moved, only what is drawn behind it." : "Form fields can't be moved. To fill one in, click Done first."); };
   const far = () => Math.hypot(last.clientX - e.clientX, last.clientY - e.clientY) >= 3;
   addEventListener("pointermove", move); addEventListener("pointerup", up); addEventListener("pointercancel", up);
   if (how) return;
@@ -1449,6 +1491,8 @@ function grab(e, p, sheet, x, y) {
       }
       return;
     }
+    if (deep && q?.kind === "text" && !down && !far()) return editWords(p, x, y);
+    if (!down && !far()) fixed(q);
     if (deep && q && !down && !far()) q = (await look({ deep })) || q;
     if (mode !== "objects" || pageNow(p.id) !== p) return;
     hold(p, q);

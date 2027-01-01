@@ -1,6 +1,6 @@
 // Keeps a copy of PDF Desk on the computer, so the installed app opens without internet.
 // build.mjs fills in the version and the fingerprint of the page. PDFs never pass through here.
-const CACHE = "pdf-desk-1.18.0-33e54f4a", PAGE = "33e54f4a278f90a6b5ea2391fe48059306403d74c6dedb6520f7d8bf5cefa011";
+const CACHE = "pdf-desk-1.19.0-2ff28c49", PAGE = "2ff28c49c9925477b7d64219b436b1e59c3b62918971d337e63b669b109e2d7b";
 const FILES = ["./", "manifest.webmanifest", "icons/icon-192.png", "icons/icon-512.png", "icons/maskable-512.png"];
 const home = new URL("./", self.location).href;
 

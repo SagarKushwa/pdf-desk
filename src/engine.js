@@ -1542,8 +1542,9 @@ function thingsOf(src, index, base) {
   for (const t of w.things) { t.ctm &&= cat(t.ctm, D); t.seen = O.cut(O.span(D, t.seen[2] >= t.seen[0] && t.seen[3] >= t.seen[1] ? t.seen : [0, 0, -1, -1]), view); if (!(t.box[2] >= t.box[0] && t.box[3] >= t.box[1])) t.seen = [0, 0, -1, -1]; }
   for (const f of w.forms) if (f?.box) f.box = O.span(D, f.box);
   // Which paragraph a letter belongs to, so a click on a word takes the whole block of text.
-  const para = new Map(), A = analyse(src, index, base);
-  for (const p of A.paras) for (const c of p.chars) if (c.at) para.set(c.at, p.id);
+  const para = new Map(), letter = new Map(), A = analyse(src, index, base);
+  for (const p of A.paras) for (const c of p.chars) if (c.at) { para.set(c.at, p.id); letter.set(c.at, c.c); }
+  for (const t of w.things) if (t.at) t.words = t.at.map((o) => letter.get(near(o[0], o[1])) || "").join("");
   // A white sheet with nothing under it can't be seen, so it can't be picked either. White over something else can: it hides that.
   const seenYet = (t) => t.seen[2] >= t.seen[0] && !t.hidden && !t.lost, hits = (a, b) => a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
   for (let i = 0; i < w.things.length; i++) { const t = w.things[i]; if (!t.white || !seenYet(t)) continue; let on = i > 20000; for (let k = i - 1; k >= 0 && !on; k--) on = seenYet(w.things[k]) && hits(w.things[k].seen, t.seen); if (!on) t.hidden = true; }
@@ -1649,6 +1650,26 @@ export const pickIn = (args) => steady(args.src, () => {
   const N = objectsNow(args), r = args.box, ids = [];
   N.R.things.forEach((t, i) => { const a = N.acts.get(i); if (!pickable(t, a)) return; const q = O.span(a ? cat(a, N.V) : N.V, t.seen); if (q[0] >= r[0] && q[1] >= r[1] && q[2] <= r[2] && q[3] <= r[3]) ids.push(i); });
   return ids.length ? outline(N, ids) : null;
+});
+// The same thing on another page, such as a logo at the top of each. Without `like` it says what to look for; with it, it
+// gives the parts that look the same in the same place, or null. Numbers in text may differ, as in "Page 3".
+export const checkTwin = (args) => steady(args.src, () => {
+  const { R, acts } = objectsNow(args), side = (b, t) => [Math.min(b[0], t[0]), Math.min(b[1], t[1]), Math.max(b[2], t[2]), Math.max(b[3], t[3])];
+  const about = (ids) => {
+    const L = ids.map((i) => R.things[i]), words = L.map((t) => t.words || "").join("").replace(/\s+/g, "").replace(/\d+/g, "#"), drawn = L.filter((t) => t.kind !== "text");
+    return { box: L.reduce((b, t) => (b ? side(b, t.seen) : t.seen), null), words, drawn: drawn.map((t) => t.kind + (t.look ?? (t.bytes ? t.e - t.s : ""))).join("|") };
+  };
+  if (!args.like) {
+    const ids = []; O.each(args.r, (i) => { if (i < R.own && pickable(R.things[i], acts.get(i))) ids.push(i); });
+    if (!ids.length) return null;
+    const m = acts.get(ids[0]);
+    return ids.every((i) => String(acts.get(i)) === String(m)) ? { ...about(ids), m: m || null } : null;
+  }
+  const { box: b, words, drawn } = args.like, ids = [], wide = /#/.test(words) ? 15 : 1.5;
+  for (let i = 0; i < R.own; i++) { const t = R.things[i], q = t.seen; if (pickable(t) && !acts.has(i) && q[0] >= b[0] - (t.words ? wide : 1.5) && q[2] <= b[2] + (t.words ? wide : 1.5) && q[1] >= b[1] - 1.5 && q[3] <= b[3] + 1.5 && (t.kind === "text" ? words : drawn)) ids.push(i); }
+  if (!ids.length) return null;
+  const a = about(ids), off = (k) => Math.abs(a.box[k] - b[k]);
+  return a.words === words && a.drawn === drawn && off(1) < 1.5 && off(3) < 1.5 && Math.min(off(0), off(2), Math.abs(a.box[0] + a.box[2] - b[0] - b[2]) / 2) < 1.5 && (words || off(0) + off(2) < 3) ? O.pack(ids) : null;
 });
 // A picture of only the chosen things, on see-through ground, to carry under the pointer.
 export const lift = (args) => steady(args.src, () => {

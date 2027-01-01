@@ -5,7 +5,7 @@ A free PDF editor that runs in your browser. Your files stay on your computer: n
 ## What it does
 
 - Edit PDF, "Edit text": change existing text, with wrapping, bold, italic, underline, alignment, size and colour
-- Edit PDF, "Edit objects": move, resize, turn or delete what is already on a page: logos, pictures, drawings, blocks of text, comments
+- Edit PDF, "Edit objects": move, resize, turn or delete what is already on a page: logos, pictures, drawings, blocks of text, comments, on one page or wherever the same thing repeats
 - Add text, dates and signatures
 - Fill in forms
 - Mark up: highlight, box, cloud, arrow, pen, stamps, erase

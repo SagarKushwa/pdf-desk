@@ -338,7 +338,7 @@ swap(s, e, `${before} 0 Tr ${num((c >> 16 & 255) / 255)} ${num((c >> 8 & 255) / 
           return;
         }
         case "BI": {
-          const act = note("image", span(S.ctm, [0, 0, 1, 1]), { ctm: S.ctm });
+          const act = note("image", span(S.ctm, [0, 0, 1, 1]), { ctm: S.ctm, look: e - s });
           if (act !== undefined) { const pic = b.subarray(s, e); swap(s, e, ""); if (act !== "gone") place(S, act, span(S.ctm, [0, 0, 1, 1]), [pic]); }
           return;
         }
@@ -356,7 +356,7 @@ swap(s, e, `${before} 0 Tr ${num((c >> 16 & 255) / 255)} ${num((c >> 8 & 255) / 
           let box = span(S.ctm, [0, 0, 1, 1]);
           if (form) { const M = numbers(x.get("Matrix"), 6) || ONE, B = numbers(x.get("BBox"), 4); box = B ? span(cat(M, S.ctm), B) : S.box; }
           else if (!kind.isName() || kind.asName() !== "Image") return;
-          const act = note(form ? "form" : "image", box, { ctm: S.ctm });
+          const act = note(form ? "form" : "image", box, { ctm: S.ctm, look: ["Width", "Height", "Length"].map((k) => x.get(k)).map((v) => (v.isNumber() ? v.asNumber() : 0)).join() });
           if (act === undefined) { used.add(named("XObject", nm)); if (inner) swap(s, e, str); return; }
           swap(s, e, "");
           if (act !== "gone") { used.add(named("XObject", nm)); place(S, act, box, [str]); }
