@@ -816,6 +816,17 @@ function joined(segs) {
   });
   return { text, at };
 }
+// Ctrl+A takes the words of the page in view, never the buttons around it.
+function selectPage() {
+  const p = state.pages[current], layer = p && sheets.get(p.id)?.layer;
+  if (view === "compare" || mode !== "select" || !layer) return;
+  const words = layer.querySelectorAll(".tl");
+  if (!words.length) return textOf(p, 2).then(({ lines }) => { if (!lines.some((l) => l.text.trim())) toast("There is no text on this page to select. It may be a picture or a scan."); }).catch(() => {});
+  const r = document.createRange(), s = getSelection();
+  r.setStart(words[0].firstChild, 0); r.setEnd(words[words.length - 1].firstChild, words[words.length - 1].textContent.length);
+  s.removeAllRanges(); s.addRange(r);
+  if (state.pages.length > 1) toast(`The text of page ${current + 1} is selected. Press Ctrl+C to copy it.`);
+}
 // Copied words keep their lines: pieces on one line are joined with a space, not each put on a line of its own.
 document.addEventListener("copy", (e) => {
   const s = getSelection();
@@ -2223,7 +2234,7 @@ async function compressDialog() {
     const lim = el("input", { type: "number", class: "in", min: 0.1, step: "any", value: goal });
     const opts = [["target", el("span", {}, "Fit under ", lim, " MB"), "Tries the gentlest setting first and stops as soon as it fits."], ["light", "Keep full quality", "Tidies the file without touching pictures."], ["medium", "Balanced", "Pictures at 200 dpi. Good for printing."], ["strong", "Small", "Pictures at 144 dpi. Good for email and screens."], ["max", "Smallest", "Pictures at 96 dpi. Small print in scans may blur."]];
     f.append(el("h2", {}, "Compress"), el("p", {}, `The file is ${mb(before)} now. Text and line drawings stay sharp. Only pictures and scans lose detail.`),
-      ...opts.map(([v, t, d], i) => el("label", { class: "choice" }, el("input", { type: "radio", name: "lv", value: v, checked: !i }), el("span", {}, el("b", {}, t), el("small", {}, d)))),
+      ...opts.map(([v, t, d], i) => el("label", { class: "choice" }, el("input", { type: "radio", name: "lv", value: v, checked: v === (goal * 1048576 < before ? "target" : "light") }), el("span", {}, el("b", {}, t), el("small", {}, d)))),
       actions(btn("Cancel", () => close()), submit(f, "Compress", () => { const v = f.elements.lv.value, m = +lim.value; if (v === "target") { if (!(m > 0)) return lim.focus(); if (m !== goal) store("pd-limit", m); } close({ level: v, limit: m }); })));
   });
   if (!pick) return;
@@ -2605,6 +2616,7 @@ addEventListener("keydown", (e) => {
   if (c && (k === "=" || k === "+")) { e.preventDefault(); return $("#zin").click(); }
   if (c && k === "-") { e.preventDefault(); return $("#zout").click(); }
   if (c && k === "0") { e.preventDefault(); return fitTo("width"); }
+  if (c && k === "a" && view !== "organize") { e.preventDefault(); return selectPage(); }
   if (view === "compare") { if (!c && (k === "n" || k === "p")) stepChange(k === "n" ? 1 : -1); return; }
   if (view === "organize") {
     if (c && k === "a") { e.preventDefault(); picked = new Set(state.pages.map((p) => p.id)); return markCards(); }

@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-Biu9EO3af43+GffMyReqiCe1C/garQxCPr027qqjces=' 'sha256-I1sv5S05TYLMbViPp80rZlWmETUoIb44zdNhG7p91m4=' blob: 'wasm-unsafe-eval'; worker-src blob: 'self'; manifest-src 'self'; style-src 'unsafe-inline'; img-src data: blob: 'self'; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-Biu9EO3af43+GffMyReqiCe1C/garQxCPr027qqjces=' 'sha256-iVOfGiw5WOCFw/jn9S0ikOKMbhbhuTKXRZdRPPzfZCI=' blob: 'wasm-unsafe-eval'; worker-src blob: 'self'; manifest-src 'self'; style-src 'unsafe-inline'; img-src data: blob: 'self'; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="description" content="Edit, sign, fill, mark up, measure, combine, compare and compress PDFs in your browser. Files stay on your computer.">
 <title>PDF Desk</title>
@@ -2986,6 +2986,21 @@ function joined(segs) {
   });
   return { text, at };
 }
+function selectPage() {
+  const p = state.pages[current], layer = p && sheets.get(p.id)?.layer;
+  if (view === "compare" || mode !== "select" || !layer) return;
+  const words = layer.querySelectorAll(".tl");
+  if (!words.length) return textOf(p, 2).then(({ lines }) => {
+    if (!lines.some((l) => l.text.trim())) toast("There is no text on this page to select. It may be a picture or a scan.");
+  }).catch(() => {
+  });
+  const r = document.createRange(), s = getSelection();
+  r.setStart(words[0].firstChild, 0);
+  r.setEnd(words[words.length - 1].firstChild, words[words.length - 1].textContent.length);
+  s.removeAllRanges();
+  s.addRange(r);
+  if (state.pages.length > 1) toast(`The text of page ${current + 1} is selected. Press Ctrl+C to copy it.`);
+}
 document.addEventListener("copy", (e) => {
   const s = getSelection();
   if (!s.rangeCount || s.isCollapsed || e.target.closest?.("input, textarea, [contenteditable]")) return;
@@ -5272,7 +5287,7 @@ async function compressDialog() {
     f.append(
       el("h2", {}, "Compress"),
       el("p", {}, `The file is ${mb(before)} now. Text and line drawings stay sharp. Only pictures and scans lose detail.`),
-      ...opts.map(([v, t, d], i2) => el("label", { class: "choice" }, el("input", { type: "radio", name: "lv", value: v, checked: !i2 }), el("span", {}, el("b", {}, t), el("small", {}, d)))),
+      ...opts.map(([v, t, d], i2) => el("label", { class: "choice" }, el("input", { type: "radio", name: "lv", value: v, checked: v === (goal * 1048576 < before ? "target" : "light") }), el("span", {}, el("b", {}, t), el("small", {}, d)))),
       actions(btn("Cancel", () => close()), submit(f, "Compress", () => {
         const v = f.elements.lv.value, m = +lim.value;
         if (v === "target") {
@@ -5900,6 +5915,10 @@ addEventListener("keydown", (e) => {
   if (c && k === "0") {
     e.preventDefault();
     return fitTo("width");
+  }
+  if (c && k === "a" && view !== "organize") {
+    e.preventDefault();
+    return selectPage();
   }
   if (view === "compare") {
     if (!c && (k === "n" || k === "p")) stepChange(k === "n" ? 1 : -1);
