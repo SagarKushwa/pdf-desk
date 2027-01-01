@@ -4,19 +4,21 @@ A free PDF editor that runs in your browser. Your files stay on your computer: n
 
 ## What it does
 
-- Edit PDF, "Edit text": change existing text, with wrapping, bold, italic, underline, alignment, size and colour
+- Edit PDF, "Edit text": type over the text on the page, with wrapping, bold, italic, underline, alignment, size and colour
 - Edit PDF, "Edit objects": move, resize, turn or delete what is already on a page: logos, pictures, drawings, blocks of text, comments, on one page or wherever the same thing repeats
+- Edit PDF, "Remove for good": take words and pictures out of the copy you save
+- Select text to copy, highlight or edit it
 - Add text, dates and signatures
 - Fill in forms
-- Mark up: highlight, box, cloud, arrow, pen, stamps, erase
+- Mark up: highlight, box, cloud, arrow, pen, stamps
 - Measure distances, paths and areas on scaled drawings
 - Reorder, turn, delete, combine and split pages
 - Compress, or fit under a size you choose
-- Find and print
+- Find, go to a page by its number, and print
 - Zoom by typing a number, or fit the width, height or whole page
 - Light, dark or system theme, and side bars that fold away
 
-It saves a new copy. Your original is never changed.
+The first save makes a new copy, and later saves go to that same copy. Your original is never changed, unless you pick the original itself in the Save window.
 
 ## Use it
 
@@ -28,7 +30,7 @@ On the website, "Install app" on the start screen gives PDF Desk its own window 
 
 ## Good to know
 
-- "Erase" removes the words and pictures under the box from the copy you save. Lines and shapes that reach outside the box are only covered with white.
+- "Remove for good" removes the words and pictures under the box from the copy you save. Lines and shapes that reach outside the box are only covered with white.
 - "Edit objects" can't move form fields. On a scanned page the whole scan is one picture.
 - Edited text does not flow on to the next page.
 - Text can only be written in languages that use Latin letters.

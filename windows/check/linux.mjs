@@ -13,9 +13,9 @@ let p = await a.firstWindow(); watch(p);
 await p.waitForSelector(".tl", { timeout: 15000 });
 say("opened with a PDF", await p.title());
 say("page sees node / launchQueue", await p.evaluate(() => [typeof require, typeof process, typeof launchQueue.setConsumer].join()));
-await p.click("#t-edit"); await nap(700); await p.locator(".seg").nth(0).click(); await p.locator(".rich").fill("Edited in the program"); await p.click(".pop .primary"); await nap(700);
+await p.click("#t-edit"); await nap(700); await p.locator(".seg").nth(0).click(); await p.locator(".rich").fill("Edited in the program"); await p.click("#ebar .primary"); await nap(700);
 await p.screenshot({ path: O + "/1.png" });
-await p.click("#saveBtn"); await p.click("dialog .primary"); await nap(2500);
+await p.click("#saveBtn"); await nap(2500);
 say("save window", sh("xdotool search --name 'Save|save' getwindowname %@"));
 const sw = sh("xdotool search --name '^Save File' | tail -1"); sh(`xdotool windowactivate --sync ${sw}`); await nap(300);
 sh(`xdotool key ctrl+a`); sh(`xdotool type --delay 20 '${O}/saved.pdf'`); await nap(500); sh(`import -window root ${O}/dlg.png`); sh("xdotool mousemove 1212 845 click 1"); await nap(2500); sh(`import -window root ${O}/dlg2.png`);
@@ -34,7 +34,7 @@ const look = () => a.evaluate(({ nativeTheme, BrowserWindow }) => nativeTheme.th
 const looks = [await look()]; await pick("Dark"); looks.push(await look(), await p.evaluate(() => document.documentElement.dataset.theme)); say("theme, then Dark", looks.join(" / "));
 say("outside request", await a.evaluate(({ session }) => session.defaultSession.fetch("https://github.com/").then((r) => "REACHED " + r.status, (e) => e.message)));
 // Unsaved work: close asks first, and after a crash the work is offered again.
-await p.click("#t-edit"); await nap(700); await p.locator(".seg").nth(1).click(); await p.locator(".rich").fill("Unsaved words"); await p.click(".pop .primary"); await nap(1800);
+await p.click("#t-edit"); await nap(700); await p.locator(".seg").nth(1).click(); await p.locator(".rich").fill("Unsaved words"); await p.click("#ebar .primary"); await nap(1800);
 await a.evaluate(({ dialog }) => { global.asked = []; global.answer = 0; dialog.showMessageBoxSync = (w, o) => { global.asked.push(o.message); return global.answer; }; });
 const closeFirst = () => a.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows().find((w) => w.getTitle().includes("tract")).close(); });
 await closeFirst(); await nap(800);

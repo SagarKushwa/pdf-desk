@@ -3,7 +3,7 @@ import { shapeOps, lengthText } from "./shapes.js";
 import * as C from "./compare.js";
 import { cat, inv, span as reachOf, pack, each } from "./sums.js";
 
-const VERSION = "1.19";
+const VERSION = "1.20";
 
 /* ================= engine link ================= */
 const $ = (s, r = document) => r.querySelector(s);
@@ -154,7 +154,7 @@ let state = { pages: [], forms: {} }; // forms: source id -> field name -> value
 let past = [], future = [], savedState = state;
 let mode = "select"; // select | edit | text | place
 let view = "start"; // start | viewer | organize
-let zoom = 1, fit = true, current = 0; // fit: false, true (width, but not huge), "width", "height" or "page"
+let zoom = 1, fit = true, fitSide = 0, current = 0; // fit: false, true (width, but not huge), "width", "height" or "page"
 let selItem = null, picked = new Set(), anchorPick = 0;
 let placing = null, seqId = 1, outName = "";
 
@@ -351,7 +351,7 @@ async function addFiles(files, { at } = {}) {
   if (!had) {
     state = savedState = { pages: list, forms: {} }; past = []; future = [];
     outName = good[0].name.replace(/\.[^.]+$/, "");
-    fit = true; current = 0; picked.clear(); scrollMain(0);
+    fit = true; fitSide = 0; current = 0; picked.clear(); scrollMain(0);
     if (good.length > 1) state = { pages: list.slice(), forms: {} }; // joining counts as a change to save
     setView(good.length > 1 ? "organize" : "viewer");
   } else {
@@ -378,17 +378,17 @@ let kept = false, sid;
 const tabs = [];
 let tab = null, asking = false;
 function blankTab() {
-  const t = { sid: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), srcs: [], view: "start", zoom: 1, fit: true, current: 0, picked: new Set(), outName: "", past: [], future: [], kept: false, x: 0, y: 0 };
+  const t = { sid: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), srcs: [], view: "start", zoom: 1, fit: true, fitSide: 0, current: 0, picked: new Set(), outName: "", past: [], future: [], kept: false, x: 0, y: 0 };
   t.state = t.savedState = { pages: [], forms: {} };
   // Held as long as the tab is open, so another window doesn't offer its work as left behind.
   navigator.locks?.request("pd-" + t.sid, () => new Promise((ok) => { t.unlock = ok; }));
   tabs.push(t);
   return t;
 }
-const putAway = () => Object.assign(tab, { sid, kept, state, savedState, past, future, outName, view, zoom, fit, current, picked, x: viewer.scrollLeft, y: view === "organize" ? $("#grid").scrollTop : viewer.scrollTop });
+const putAway = () => Object.assign(tab, { sid, kept, state, savedState, past, future, outName, view, zoom, fit, fitSide, current, picked, x: viewer.scrollLeft, y: view === "organize" ? $("#grid").scrollTop : viewer.scrollTop });
 function takeOut(t) {
   tab = t;
-  ({ sid, kept, state, savedState, past, future, outName, view, zoom, fit, current, picked } = t);
+  ({ sid, kept, state, savedState, past, future, outName, view, zoom, fit, fitSide, current, picked } = t);
 }
 const tabDirty = (t) => (t === tab ? dirty() : t.state !== t.savedState && t.state.pages.length > 0);
 const tabName = (t) => (t.cmp ? `${t.cmp.names[0]} / ${t.cmp.names[1]}` : (t === tab ? outName : t.outName) || "New tab");
@@ -419,7 +419,7 @@ async function closeTab(t) {
   if (tabDirty(t)) {
     if (!(await showTab(t))) return;
     const how = await dialog((f, close) => f.append(el("h2", {}, `Close ${outName}?`), el("p", {}, "You have changes that haven't been saved."),
-      actions(btn("Close without saving", () => close("drop"), "danger"), btn("Keep working", () => close()), btn("Save a copy", () => close("save"), "primary"))));
+      actions(btn("Close without saving", () => close("drop"), "danger"), btn("Keep working", () => close()), btn(tab.copy ? "Save" : "Save a copy", () => close("save"), "primary"))));
     if (how === "save") await saveDialog(state.pages, "all");
     if (!how || (how === "save" && dirty())) return;
   }
@@ -460,7 +460,10 @@ const TOOLS = [
 ];
 for (const t of TOOLS) $("#rail").append(t ? el("button", { id: "t-" + t[0], onclick: () => tool(t[0]) }, icon(t[2]), t[1]) : el("hr"));
 
+let chosen = null, heldWords = []; // words selected before Mark up was opened
+$("#rail").addEventListener("pointerdown", () => { heldWords = mode === "select" ? pickedWords() : []; }, true);
 async function tool(name) {
+  const words = heldWords.length ? heldWords : mode === "select" ? pickedWords() : []; heldWords = [];
   if (pop && !(await settled())) return;
   if (name === "organize") { setMode("select"); return setView(view === "organize" ? "viewer" : "organize"); }
   if (name === "add") return choose({ at: state.pages.length });
@@ -469,19 +472,21 @@ async function tool(name) {
   setFold("side", false);
   if (name === "compare") return compareDialog();
   if (view !== "viewer") setView("viewer");
+  chosen = name === "mark" && words.length ? words : null;
   setMode(name === "edit" ? editing : name);
 }
 // Edit PDF holds two ways of editing. It opens with the one used last.
-const EDITS = [["edit", "Edit text"], ["objects", "Edit objects"]];
+const EDITS = [["edit", "Edit text"], ["objects", "Edit objects"], ["erase", "Remove for good"]];
 let editing = "edit";
 const isEdit = (m) => EDITS.some(([k]) => k === m);
 const TIPS = {
   edit: "Click any text to change it. Longer text wraps, and what is below moves down.",
   text: "Click on the page where the text should start.",
   objects: "Click a picture, drawing or text, then drag it. Drag a corner to resize, or press Delete to remove it.",
+  erase: "Drag over words or pictures to take them out of the copy you save. Longer lines are only covered.",
 };
 function setMode(m) {
-  if (isEdit(m)) editing = m;
+  if (isEdit(m) && m !== "erase") editing = m;
   mode = m; placing = null; stopDraw(); $(".ghost")?.remove(); document.body.classList.remove("placing");
   document.body.classList.toggle("addtext", m === "text"); document.body.classList.toggle("objects", m === "objects");
   if (m !== "select") selItem = null;
@@ -537,9 +542,24 @@ function chrome() {
   $("#undo").disabled = !past.length; $("#redo").disabled = !future.length;
   $("#fname").textContent = has ? outName : tab.cmp ? "Compare" : "No file open";
   const size = [...new Set(state.pages.map((p) => p.src))].reduce((t, id) => t + sources.get(id).size, 0);
-  $("#fmeta").textContent = has ? `${view === "viewer" ? `Page ${current + 1} of ${state.pages.length}` : plural(state.pages.length, "page")} · ${mb(size)}${dirty() ? " · not saved" : ""}` : tab.cmp ? tabName(tab) : "";
+  $("#pgbox").hidden = !has || view !== "viewer"; $("#pcount").textContent = state.pages.length;
+  showPage();
+  const copy = has && tab.copy;
+  $("#fmeta").textContent = has ? `${view === "viewer" ? "" : plural(state.pages.length, "page") + " · "}${mb(size)}${dirty() ? " · not saved" : copy ? ` · saved in ${copy.name}` : ""}` : tab.cmp ? tabName(tab) : "";
+  $("#saveBtn").textContent = copy ? "Save" : "Save a copy"; $("#saveBtn").title = copy ? `Save to ${copy.name} (Ctrl+S)` : "Save a copy (Ctrl+S)";
+  $("#saveMore").hidden = !copy;
   drawTabs();
   document.title = (dirty() ? "• " : "") + (has || tab.cmp ? tabName(tab) + (ownWindow.matches ? "" : " · PDF Desk") : "PDF Desk");
+}
+// The page number can be typed over to go to a page.
+function showPage() { const i = $("#pnum"); i.style.width = String(state.pages.length).length + 2.4 + "ch"; if (document.activeElement !== i || !i.dirty) i.value = current + 1; }
+{
+  const i = $("#pnum"), use = () => { const n = Math.round(parseFloat(i.value)), go = i.dirty && n > 0; i.dirty = false; if (go && view === "viewer") { closePop(); goTo(Math.min(n, state.pages.length) - 1); } showPage(); };
+  i.onfocus = () => i.select();
+  i.onpointerdown = (e) => { if (document.activeElement !== i) { e.preventDefault(); i.focus(); } };
+  i.oninput = () => { i.dirty = true; };
+  i.onblur = use;
+  i.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); use(); viewer.focus({ preventScroll: true }); } if (e.key === "Escape") { i.dirty = false; showPage(); viewer.focus({ preventScroll: true }); } };
 }
 function refresh() {
   if (!state.pages.length && view !== "start" && !tab.cmp) view = "start", $("#start").hidden = false, $("#viewer").hidden = $("#organize").hidden = true;
@@ -677,16 +697,18 @@ function fitScale(how, roomW, roomH, w, h) {
   const across = roomW / w, down = roomH / h;
   return Math.min(8, Math.max(0.05, how === true ? Math.min(1.6, across) : how === "width" ? across : how === "height" ? down : Math.min(across, down)));
 }
+// The panel on the right takes room from the page without changing its size. fitSide: the panel's width when the fit was chosen.
+const sideRoom = () => (innerWidth > 900 ? $("#side").parentNode.offsetWidth : 0);
 function fitPage() {
   const p = state.pages[current]; if (!p) return;
-  zoom = fitScale(fit, viewer.clientWidth - GAP * 2 - 14, viewer.clientHeight - GAP * 2, pw(p), ph(p)); layout();
+  zoom = fitScale(fit, Math.max(120, viewer.clientWidth + sideRoom() - fitSide) - GAP * 2 - 14, viewer.clientHeight - GAP * 2, pw(p), ph(p)); layout();
 }
 // Shown the way other PDF programs do: at 100% a page has its real paper size (a screen has 96 dots to the inch, a PDF 72).
 const REAL = 96 / 72, asShown = (z) => Math.round(z / REAL * 100);
 function showZoom(z) { const i = $("#zval"); if (document.activeElement !== i || !i.dirty) i.value = asShown(z) + "%"; }
 const zoomNow = () => (tab.cmp ? tab.cmp.scale : zoom);
 function zoomTo(z) { if (tab.cmp) return zoomCompare(z, false); fit = false; setZoom(z); }
-function fitTo(how) { if (tab.cmp) return zoomCompare(0, how); fit = how; const c = current; closePop(); goTo(c); }
+function fitTo(how) { if (tab.cmp) return zoomCompare(0, how); fit = how; fitSide = sideRoom(); const c = current; closePop(); goTo(c); }
 $("#zin").onclick = () => zoomTo(zoomNow() * 1.25);
 $("#zout").onclick = () => zoomTo(zoomNow() / 1.25);
 {
@@ -710,13 +732,24 @@ function zoomMenu() {
 }
 $("#zmenu").onclick = zoomMenu;
 viewer.addEventListener("wheel", (e) => { if (!e.ctrlKey) return; e.preventDefault(); fit = false; setZoom(zoom * Math.exp(-e.deltaY / 300), e.clientX, e.clientY); }, { passive: false });
-let lastWidth = 0, lastHeight = 0;
+let lastRoom = 0, lastHeight = 0, lastTop = null, lastTab = null, lastInner = 0;
 new ResizeObserver(() => {
-  if (view !== "viewer" || !state.pages.length) return;
-  const wide = viewer.clientWidth !== lastWidth; lastWidth = viewer.clientWidth;
-  const tall = viewer.clientHeight !== lastHeight && (fit === "height" || fit === "page"); lastHeight = viewer.clientHeight;
-  // Only a new width needs a new fit; a panel opening below must not move the page.
-  if (fit && !pop && (wide || tall)) goTo(current); else layout();
+  if (view !== "viewer" || !state.pages.length) { lastTop = null; return; }
+  const room = viewer.clientWidth + sideRoom(), wide = room !== lastRoom; lastRoom = room;
+  const tall = viewer.clientHeight !== lastHeight && (fit === "height" || fit === "page") && lastTop === null; lastHeight = viewer.clientHeight;
+  const top = viewer.getBoundingClientRect().top, down = lastTab === tab && lastTop !== null ? top - lastTop : 0; lastTop = top; lastTab = tab;
+  const resized = innerHeight !== lastInner; lastInner = innerHeight;
+  // Only a new window or folded bar needs a new fit. A panel or a bar above the page leaves the page where it is.
+  if (fit && !pop && (wide || tall || (resized && (fit === "height" || fit === "page")))) return goTo(current);
+  const p = state.pages[current], left = (stack.offsetWidth - pw(p) * zoom) / 2 - viewer.scrollLeft;
+  layout();
+  viewer.scrollLeft = (stack.offsetWidth - pw(p) * zoom) / 2 - left;
+  if (down) { viewer.scrollTop += down; paint(); }
+  if (pop?.again) pop.again();
+  if (pop?.reveal) { // a taller bar must not hide the very words it is for
+    const [id, a, z] = pop.reveal, n = sheets.get(id)?.node; pop.reveal = null;
+    if (n) { const t = n.offsetTop + a * zoom - 14, b = n.offsetTop + z * zoom + 14; if (t < viewer.scrollTop) viewer.scrollTop = t; else if (b > viewer.scrollTop + viewer.clientHeight) viewer.scrollTop = Math.min(t, b - viewer.clientHeight); paint(); }
+  }
 }).observe(viewer);
 
 /* ---------- thumbnails ---------- */
@@ -848,6 +881,53 @@ document.addEventListener("copy", (e) => {
   if (!out) return;
   e.clipboardData.setData("text/plain", out); e.preventDefault();
 });
+// The words that are selected now, page by page, with the places they take up.
+function pickedWords() {
+  const s = getSelection(), out = [];
+  if (!s.rangeCount || s.isCollapsed || view !== "viewer") return out;
+  const r = s.getRangeAt(0);
+  for (const p of state.pages) {
+    const sh = sheets.get(p.id); if (!sh || !r.intersectsNode(sh.node)) continue;
+    const at = sh.node.getBoundingClientRect(), boxes = [], text = [];
+    for (const w of sh.layer.querySelectorAll(".tl")) {
+      if (!w.seg || !r.intersectsNode(w)) continue;
+      const all = w.textContent; let a = r.startContainer === w.firstChild ? r.startOffset : 0, z = r.endContainer === w.firstChild ? r.endOffset : all.length;
+      while (a < z && !all[a].trim()) a++; while (z > a && !all[z - 1].trim()) z--;
+      if (a >= z) continue;
+      const q = document.createRange(); q.setStart(w.firstChild, a); q.setEnd(w.firstChild, z);
+      const b = q.getBoundingClientRect(), more = Math.abs(w.seg.angle) < 1 ? w.seg.size * 0.1 : 0;
+      boxes.push([(b.left - at.left) / zoom - 1, (b.top - at.top) / zoom, (b.right - at.left) / zoom + 1, (b.bottom - at.top) / zoom + more]); text.push(all.slice(a, z));
+    }
+    if (boxes.length) out.push({ pid: p.id, boxes, text });
+  }
+  return out;
+}
+function highlightWords(words) {
+  dropPop(); getSelection().removeAllRanges(); chosen = null;
+  commit(state.pages.map((p) => {
+    const w = words.find((q) => q.pid === p.id); if (!w) return p;
+    const x = Math.min(...w.boxes.map((b) => b[0])), y = Math.min(...w.boxes.map((b) => b[1])), W = Math.max(...w.boxes.map((b) => b[2])) - x, H = Math.max(...w.boxes.map((b) => b[3])) - y;
+    return { ...p, items: [...p.items, { id: seqId++, type: "shape", kind: "highlight", angle: 0, color: ink.marker, lw: ink.lw, x, y, w: W, h: H, rects: w.boxes.map((b) => [(b[0] - x) / W, (b[1] - y) / H, (b[2] - b[0]) / W, (b[3] - b[1]) / H]) }] };
+  }));
+}
+async function editPicked({ pid, boxes, text }) {
+  dropPop(); getSelection().removeAllRanges(); setMode("edit");
+  const p = pageNow(pid), x = (boxes[0][0] + boxes[0][2]) / 2, y = (boxes[0][1] + boxes[0][3]) / 2;
+  const g = (await textOf(p, 0).catch(() => ({ paras: [] }))).paras.find((q) => Math.abs(q.angle) < 1 ? x > q.x - 1 && x < q.x + q.width + 1 && y > q.y - 1 && y < q.y + q.height + 1 : Math.hypot(q.x - x, q.y - y) < q.width + q.height);
+  if (g && mode === "edit" && !pop) editSeg(pageNow(pid), g, text.join(" "));
+}
+// What can be done with selected words, offered next to them as soon as the mouse is let go.
+function offerWords() {
+  if (mode !== "select" || pop || drag) return;
+  const words = pickedWords(); if (!words.length) return;
+  const w = words[0], p = pageNow(w.pid), b = w.boxes[0];
+  const node = el("div", { class: "pop words", role: "toolbar", "aria-label": "Selected text", onmousedown: (e) => e.preventDefault() },
+    btn("Copy", () => { const done = document.execCommand("copy"); dropPop(); toast(done ? "Copied." : "The browser did not allow copying. Press Ctrl+C.", done ? "" : "bad"); }),
+    btn("Highlight", () => highlightWords(words)), words.length === 1 ? btn("Edit text", () => editPicked(w)) : "");
+  openPop(p, b[0], b[1], Math.max(...w.boxes.map((q) => q[3])) - b[1], node);
+  const over = sheets.get(p.id).node.offsetTop + b[1] * zoom - node.offsetHeight - 8; // above the first line when there is room
+  if (over > viewer.scrollTop + 4) node.style.top = over + "px";
+}
 let findRun = 0;
 async function runFind(q) {
   const me = ++findRun, note = $("#find span"), low = q.toLowerCase().replace(/\s+/g, " "), hits = [];
@@ -903,13 +983,25 @@ function openFind() {
 function closeFind() { findRun++; $("#find").hidden = true; find = { q: "", hits: [], at: 0 }; drawLayers(); }
 
 /* ---------- print ---------- */
+// Opens the print window straight away, from a hidden frame that holds the finished file. False where a browser can't do that.
+async function printHere(url) {
+  if (!navigator.pdfViewerEnabled || !/^https?:$/.test(location.protocol)) return false; // the Windows program has a print window of its own, and the page opened from the disk may not do this
+  $("#printFrame")?.remove();
+  const f = el("iframe", { id: "printFrame", title: "Print", tabIndex: -1 });
+  const ready = new Promise((ok) => { f.onload = () => ok(true); setTimeout(() => ok(false), 15000); });
+  f.src = url; document.body.append(f);
+  try { if (!(await ready)) throw new Error("The print frame did not load."); f.contentWindow.focus(); f.contentWindow.print(); return true; }
+  catch (e) { console.warn(e); f.remove(); return false; }
+}
 async function printFile() {
   if (!state.pages.length) return;
   if (!(await settled())) return;
   busy("Getting the pages ready to print");
   try {
     const r = await call("build", { forms: state.forms, pages: forEngine(state.pages) }, { pri: 0 });
-    const w = open(URL.createObjectURL(new Blob([r.bytes], { type: "application/pdf" })), "_blank");
+    const url = URL.createObjectURL(new Blob([r.bytes], { type: "application/pdf" }));
+    if (await printHere(url)) return busy();
+    const w = open(url, "_blank");
     toast(w ? "The finished file opened in a new tab. Press Ctrl+P there to print." : "Your browser blocked the print tab. Allow pop-ups for PDF Desk and try again.", w ? "" : "bad", 8000);
   } catch (e) { fail("Could not get the file ready to print.")(e); }
   busy();
@@ -1029,7 +1121,22 @@ const keepOn = (p, it, x, y) => ({ x: Math.min(pw(p) - it.w / 2, Math.max(-it.w 
 
 /* ---------- small panels next to things ---------- */
 let pop = null;
-function dropPop() { if (pop) { const f = pop.finish; pop.node.remove(); pop = null; f && f(); keepSoon(); } }
+function dropPop() { if (pop) { const f = pop.finish; pop.node.remove(); pop = null; $("#ebar").hidden = true; $("#ebar").replaceChildren(); f && f(); keepSoon(); } }
+// While words are typed, their buttons stand in the bar above the page, so nothing on the page is covered.
+// Very small or turned words can't be typed over, so for those the box stands in the bar too, and the page shows the result.
+function openBar(...kids) { $("#ebar").replaceChildren(...kids); $("#ebar").hidden = false; }
+const FACES = { sans: 'Helvetica, Arial, "Liberation Sans", sans-serif', serif: '"Times New Roman", "Liberation Serif", Times, serif', mono: '"Courier New", "Liberation Mono", monospace' };
+// The colour of the paper behind a piece of the page: the one most of its dots have.
+function paperAt(p, x, y, w, h) {
+  const c = sheets.get(p.id)?.base, k = c?.width ? c.width / pw(p) : 0;
+  if (!k) return [255, 255, 255];
+  const t = el("canvas", { width: 120, height: 40 }), g = t.getContext("2d", { willReadFrequently: true }), n = new Map(); g.imageSmoothingEnabled = false;
+  g.fillStyle = "#fff"; g.fillRect(0, 0, 120, 40);
+  g.drawImage(c, x * k, y * k, Math.max(1, w * k), Math.max(1, h * k), 0, 0, 120, 40);
+  const d = g.getImageData(0, 0, 120, 40).data; let best = 0, top = 0;
+  for (let i = 0; i < d.length; i += 4) { const v = (d[i] << 16) | (d[i + 1] << 8) | d[i + 2], m = (n.get(v) || 0) + 1; n.set(v, m); if (m > top) { top = m; best = v; } }
+  return [best >> 16, (best >> 8) & 255, best & 255];
+}
 // Clicking away, changing tools or saving keeps what was typed. Only Cancel and Escape throw it away.
 let keeping = Promise.resolve();
 // Before saving or printing: false when the open box holds something that can't be written.
@@ -1074,7 +1181,7 @@ function itemPop(p, it) {
   }
   function reopen() { const f = findItem(it.id); if (f) itemPop(f.p, f.it); }
   if (state.pages.length > 1) kids.push(btn("Put on more pages", () => morePages(p, it)));
-  kids.push(btn("Delete", () => removeItem(p.id, it.id), "danger"));
+  kids.push(btn(it.kind === "white" ? "Bring back" : "Delete", () => removeItem(p.id, it.id), it.kind === "white" ? "" : "danger"));
   openPop(p, it.x, it.y, it.angle % 180 ? it.h / 2 + it.w / 2 : it.h, el("div", { class: "pop" }, ...kids));
 }
 function removeItem(pid, id) { dropPop(); selItem = null; setPage(pid, (p) => ({ items: p.items.filter((i) => i.id !== id) })); }
@@ -1198,8 +1305,8 @@ function richBox(runs, onChange) {
   return api;
 }
 
-function editSeg(p, g) {
-  const e = g.now;
+function editSeg(p, g, words) {
+  const e = g.now, here = Math.abs(g.angle) < 1 && g.size * zoom >= 10;
   const start = e ? e.raw || e.runs || [[e.text, g.runs[0]?.[1] || ""]] : g.runs;
   let align = e?.align || g.align;
   const round = (v) => Math.round(v * 10) / 10;
@@ -1212,7 +1319,20 @@ function editSeg(p, g) {
     on: () => ({ ...rich.state(), [align]: true }),
     act: (k) => { if (k.length === 1) rich.toggle(k); else { align = k; look(); } rich.box.focus({ preventScroll: true }); },
   });
-  rich.box.style.width = Math.min(viewer.clientWidth - 60, 760, Math.max(500, g.width * zoom + 40)) + "px";
+  // Lays the box exactly over the words on the page, in the same size and nearly the same letters.
+  const face = FACES[g.family] || FACES.sans, paper = here ? paperAt(p, g.x, g.y, g.width, g.height) : null;
+  meas.font = `${g.runs[0]?.[1].includes("i") ? "italic " : ""}${g.runs[0]?.[1].includes("b") ? 700 : 400} 100px ${face}`;
+  // Spread lines tell nothing about the letters themselves.
+  const wide0 = meas.measureText(g.line.text), tight = g.align === "justify" ? 0 : Math.max(-0.06, Math.min(0.06, (g.line.width / g.size - wide0.width / 100) / Math.max(1, g.line.text.length)));
+  const up = wide0.fontBoundingBoxAscent / 100 || 0.9, low = wide0.fontBoundingBoxDescent / 100 || 0.22;
+  const dress = (now = g) => {
+    const color = unhex(col.value), z = (+size.value || g.size) * zoom, lead = Math.max(1, g.lead / g.size);
+    if (!here) return dressBox(rich.box, { size: +size.value, base: g.size, color, align });
+    const off = (0.92 - (lead - up - low) / 2 - up) * z, s = sheets.get(p.id)?.node;
+    Object.assign(rich.box.style, { textAlign: align, color: rgb(color), caretColor: rgb(color), background: rgb(paper), fontFamily: face, fontSize: z + "px", lineHeight: lead * z + "px", letterSpacing: tight * z + "px",
+      paddingTop: Math.max(0, off) + "px", textIndent: g.lines > 1 ? g.indent * zoom + "px" : "0", minWidth: Math.max(now.width, now === g ? 0 : 4) * zoom + "px", minHeight: now.height * zoom + "px", maxWidth: Math.max(g.room, g.width) * zoom + 3 + "px", width: g.lines > 1 ? g.room * zoom + 3 + "px" : "max-content" });
+    if (s) Object.assign(node.style, { left: s.offsetLeft + now.x * zoom + "px", top: s.offsetTop + now.y * zoom + Math.min(0, off) + "px" });
+  };
   let working = false, warned = null;
   const draft = (gone) => {
     let raw = gone ? [] : sameRuns(rich.read().map(([t, f]) => [seenOnly(t), f]));
@@ -1231,9 +1351,9 @@ function editSeg(p, g) {
     return { edit, edits, same };
   };
   // Redraw the page shortly after each change, so it shows what Apply will give.
-  let timer, turn = 0, open = true, passed = "";
+  let timer, turn = 0, open = true, passed = "", seen = g;
   const look = () => {
-    dressBox(rich.box, { size: +size.value, base: g.size, color: unhex(col.value), align });
+    dress(seen);
     clearTimeout(timer);
     timer = setTimeout(async () => {
       const me = ++turn, { edits } = draft();
@@ -1244,7 +1364,7 @@ function editSeg(p, g) {
         err.hidden = true; warned = null; passed = JSON.stringify(edits); keepSoon();
         setLive({ id: p.id, edits });
         const now = (await textOf({ ...p, edits }, 0)).paras.find((q) => q.id === g.id);
-        if (!late() && now) placePop(p, g.x, now.y, Math.abs(g.angle) < 1 ? Math.max(now.height, g.height) : 0);
+        if (!late() && now) dress((seen = now));
       } catch (x) { if (!late()) { err.hidden = false; err.textContent = x.message; } }
     }, 160);
   };
@@ -1272,18 +1392,22 @@ function editSeg(p, g) {
   });
   const watch = () => { if (document.activeElement === rich.box) bar.mark(); };
   document.addEventListener("selectionchange", watch);
-  const node = el("div", { class: "pop edit" }, bar.node, rich.box, err,
-    el("div", { class: "row" }, el("small", { class: "grow" }, "Select words to format only those. Shift+Enter starts a new line."),
-      btn("Remove", () => apply(true), "danger"), btn("Cancel", dropPop), btn("Apply", () => apply(), "primary")));
-  openPop(p, g.x, g.y, Math.abs(g.angle) < 1 ? g.height : 0, node, () => { open = false; clearTimeout(timer); document.removeEventListener("selectionchange", watch); setLive(null); }, () => {
+  const node = el("div", { class: here ? "onpage" : "", hidden: !here }, here ? rich.box : "");
+  openPop(p, g.x, g.y, 0, node, () => { open = false; clearTimeout(timer); document.removeEventListener("selectionchange", watch); setLive(null); }, () => {
     const { edits, same } = draft();
     if (JSON.stringify(edits) === JSON.stringify(state.pages.find((q) => q.id === p.id)?.edits ?? edits) || (same && !e)) return null;
     return { sure: passed === JSON.stringify(edits), check: () => call("checkEdit", { src: p.src, index: p.index, edits }, { pri: 0 }), commit: () => setPage(p.id, () => ({ edits })), pages: () => state.pages.map((q) => (q.id === p.id ? { ...q, edits } : q)) };
   });
-  dressBox(rich.box, { size: +size.value, base: g.size, color: unhex(col.value), align });
+  openBar(el("div", { class: "row" }, bar.node, el("small", { class: "grow" }, "Select words to format only those. Shift+Enter starts a new line."),
+    btn("Remove", () => apply(true), "danger"), btn("Cancel", dropPop), btn("Apply", () => apply(), "primary")), here ? "" : rich.box, err);
+  const turn0 = (g.angle * Math.PI) / 180, ys = [0, g.width * Math.sin(turn0), g.height * Math.cos(turn0), g.width * Math.sin(turn0) + g.height * Math.cos(turn0)];
+  pop.reveal = [p.id, g.y + Math.min(...ys), g.y + Math.max(...ys)];
+  pop.again = () => dress(seen); dress();
   rich.box.focus({ preventScroll: true });
   const n = g.lines > 1 || e ? joinRuns(start).length : 0;
-  rich.select(n, joinRuns(start).length); bar.mark();
+  rich.select(n, joinRuns(start).length);
+  const i = words ? joinRuns(start).indexOf(words) : -1; if (i >= 0) rich.select(i, i + words.length);
+  bar.mark();
 }
 
 /* ---------- moving, resizing and deleting what is already on the page ---------- */
@@ -1552,8 +1676,8 @@ function like(d, v) {
 function store(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch { return false; } }
 
 function textPop(p, x, y, it) {
-  const st = it || textStyle;
-  const area = el("textarea", { rows: 2, value: it ? it.text : "", placeholder: "Type here", "aria-label": "Text", style: { width: "100%" } });
+  const st = it || textStyle, here = !it?.angle && st.size * zoom >= 10;
+  const area = el("textarea", { rows: 2, value: it ? it.text : "", placeholder: "Type here", "aria-label": "Text", spellcheck: false });
   const size = el("input", { type: "number", min: 4, max: 400, step: 0.5, value: Math.round(st.size * 10) / 10, "aria-label": "Size" });
   const col = el("input", { type: "color", value: hex(st.color), "aria-label": "Colour" });
   const look = { b: !!st.bold, i: !!st.italic, u: !!st.underline, c: st.case === "c", l: st.case === "l", align: st.align || "left" };
@@ -1570,14 +1694,19 @@ function textPop(p, x, y, it) {
   const show = () => {
     const { text, s, m } = draft();
     Object.assign(area.style, { fontWeight: look.b ? 700 : 400, fontStyle: look.i ? "italic" : "normal", textDecoration: look.u ? "underline" : "none", textTransform: look.c ? "uppercase" : look.l ? "lowercase" : "none" });
-    dressBox(area, { size: s.size, base: 12, color: s.color, align: s.align });
-    ghost?.remove();
     const sheet = sheets.get(p.id);
+    if (!here) dressBox(area, { size: s.size, base: 12, color: s.color, align: s.align });
+    ghost?.remove();
     if (!pop || !sheet) return;
     const old = it && sheet.node.querySelector(`[data-item="${it.id}"]`); if (old) old.style.visibility = "hidden";
     const g = { ...(it || { type: "text", angle: 0, x, y: y - s.size * 0.6 }), id: -1, text, ...s, ...m };
+    if (here) { // the box is the text: same place, same letters
+      const z = s.size * zoom, empty = area.value ? 0 : measure("Type here", s.size, s.bold, s.italic).w;
+      Object.assign(area.style, { font: `${look.i ? "italic " : ""}${look.b ? 700 : 400} ${z}px/1.2 ${FACES.sans}`, color: rgb(s.color), caretColor: rgb(s.color), textAlign: s.align, width: Math.max(m.w, empty) * zoom + 3 + "px", height: Math.max(1, area.value.split("\n").length) * z * 1.2 + 1 + "px" });
+      Object.assign(pop.node.style, { left: sheet.node.offsetLeft + g.x * zoom + "px", top: sheet.node.offsetTop + g.y * zoom + "px" });
+      return;
+    }
     ghost = itemNode(p, g); ghost.classList.remove("sel"); ghost.style.pointerEvents = "none"; sheet.node.append(ghost);
-    placePop(p, g.x, g.y, g.h);
   };
   const act = (k) => {
     if (k.length === 1) { look[k] = !look[k]; if (k === "c") look.l = false; if (k === "l") look.c = false; } else look.align = k;
@@ -1597,23 +1726,26 @@ function textPop(p, x, y, it) {
     else { const n = { id: seqId++, type: "text", angle: 0, x, y: y - s.size * 0.6, text, raw, ...s, ...m }; addItem(p.id, n); }
   };
   area.onkeydown = (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); apply(); } if (e.key === "Escape") { e.stopPropagation(); dropPop(); } if ((e.ctrlKey || e.metaKey) && ["b", "i", "u"].includes(e.key.toLowerCase())) { e.preventDefault(); act(e.key.toLowerCase()); bar.mark(); } };
-  openPop(p, x, y, it ? it.h : 0, el("div", { class: "pop edit" }, bar.node, area, err, el("div", { class: "row" }, el("small", { class: "grow" }, "Ctrl+Enter adds it"), btn("Cancel", dropPop), btn(it ? "Apply" : "Add", apply, "primary"))), () => { ghost?.remove(); ghost = null; drawLayers(); }, () => {
+  openPop(p, x, y, 0, el("div", { class: here ? "onpage" : "", hidden: !here }, here ? area : ""), () => { ghost?.remove(); ghost = null; drawLayers(); }, () => {
     const { text, raw, s, m } = draft(), was = it && findItem(it.id)?.it;
     if (!text || (was && was.text === text && Object.keys(s).every((k) => JSON.stringify(s[k] || "") === JSON.stringify(was[k] || "")))) return null;
     const n = { ...(was || { id: seqId++, type: "text", angle: 0, x, y: y - s.size * 0.6 }), text, raw, ...s, ...m };
     const pages = () => state.pages.map((q) => (q.id !== p.id ? q : { ...q, items: was ? q.items.map((k) => (k.id === was.id ? n : k)) : [...q.items, n] }));
     return { check: () => call("checkText", { text }, { pri: 0 }), commit: () => commit(pages()), pages };
   });
-  show(); area.focus({ preventScroll: true });
+  openBar(el("div", { class: "row" }, bar.node, el("small", { class: "grow" }, it ? "Ctrl+Enter keeps it" : "Ctrl+Enter adds it"), btn("Cancel", dropPop), btn(it ? "Apply" : "Add", apply, "primary")), here ? "" : area, err);
+  pop.reveal = [p.id, it ? it.y : y - st.size, it ? it.y + it.h : y + st.size]; pop.again = show; show(); area.focus({ preventScroll: true });
 }
 function editItem(pid, id) { const f = findItem(id); if (f) textPop(f.p, f.it.x, f.it.y, f.it); }
 function addItem(pid, it) { setMode("select"); selItem = it.id; setPage(pid, (p) => ({ items: [...p.items, it] })); }
 
+addEventListener("pointerup", (e) => { if (!e.button && mode === "select" && view === "viewer" && !$("#dlg").open && !pop?.node.contains(e.target) && !e.target.closest?.(".rail,.top,.side,.ebar")) setTimeout(offerWords); });
 viewer.addEventListener("pointerdown", (e) => {
+  if (chosen) { chosen = null; if (mode === "mark") side(); }
   if (e.button || pop?.node.contains(e.target)) return;
   const sh = e.target.closest(".sheet");
   // Words that can't be written yet stay in their box, with the reason, instead of being lost.
-  if (pop?.take && pop.node.querySelector(".err:not([hidden])") && pop.take()) return;
+  if (pop?.take && $("#ebar .err:not([hidden])") && pop.take()) return;
   const hadPop = !!pop; closePop();
   if (sh) {
     const p = state.pages.find((q) => q.id === +sh.dataset.page), r = sh.getBoundingClientRect();
@@ -1839,12 +1971,12 @@ const [x0, y0, x1, y1] = f.rect, turns = (((p.rot % 360) + 360) % 360) / 90;
 /* ================= markup and measuring ================= */
 const PENS = [["Red", [208, 32, 32]], ["Blue", [24, 84, 184]], ["Green", [18, 122, 70]], ["Orange", [222, 110, 0]], ["Black", [20, 20, 20]]];
 const MARKER = [["Yellow", [255, 224, 40]], ["Green", [130, 230, 110]], ["Pink", [255, 150, 190]], ["Blue", [130, 205, 255]], ["Orange", [255, 180, 80]]];
-const MARKS = [["highlight", "Highlight", "Drag over the words to highlight them."], ["box", "Box", "Drag to draw a box. Hold Shift for a square."], ["cloud", "Cloud", "Drag around the area to cloud."], ["ellipse", "Circle", "Drag to draw. Hold Shift for a perfect circle."], ["arrow", "Arrow", "Drag from the tail to the point of the arrow."], ["line", "Line", "Drag to draw a line. Hold Shift to keep it straight."], ["pen", "Pen", "Draw freely on the page."], ["white", "Erase", "Drag over something to erase it. In the copy you save, the words and pictures under it are removed for good."]];
+const MARKS = [["highlight", "Highlight", "Drag over the words to highlight them."], ["box", "Box", "Drag to draw a box. Hold Shift for a square."], ["cloud", "Cloud", "Drag around the area to cloud."], ["ellipse", "Circle", "Drag to draw. Hold Shift for a perfect circle."], ["arrow", "Arrow", "Drag from the tail to the point of the arrow."], ["line", "Line", "Drag to draw a line. Hold Shift to keep it straight."], ["pen", "Pen", "Draw freely on the page."]];
 const STAMPS = [["APPROVED", 2], ["REVIEWED", 1], ["REVISED", 3], ["REJECTED", 0], ["DRAFT", 4], ["AS BUILT", 1], ["NOT FOR CONSTRUCTION", 0]];
 const GAUGES = [["dist", "Distance", "Drag, or click the start and the end. Hold Shift to keep it straight."], ["run", "Path length", "Click each corner. Double-click or press Enter to finish."], ["area", "Area", "Click each corner. Double-click or press Enter to finish."]];
 const ink = like({ color: PENS[0][1], marker: MARKER[0][1], lw: 2 }, load("pd-ink", {}));
-let tool2 = { mark: "highlight", measure: null }, sketch = null; // sketch: what is being drawn right now
-const drawing = () => (mode === "mark" || mode === "measure") && !!tool2[mode];
+let tool2 = { mark: "highlight", measure: null, erase: "white" }, sketch = null; // sketch: what is being drawn right now
+const drawing = () => (mode === "mark" || mode === "measure" || mode === "erase") && !!tool2[mode];
 
 const svgEsc = (t) => t.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
 function shapeSvg(it, hit) {
@@ -1975,9 +2107,9 @@ const toolGrid = (list, off) => el("div", { class: "tg" }, ...list.map(([k, n]) 
 function markSide(s) {
   const hl = tool2.mark === "highlight", set = (o) => { Object.assign(ink, o); store("pd-ink", ink); side(); };
   tip(MARKS.find((m) => m[0] === tool2.mark)?.[2]);
-  s.replaceChildren(el("h2", {}, "Mark up"), el("p", {}, "Pick a tool and draw. Use Select to move or change marks."), toolGrid(MARKS),
-    tool2.mark === "white" ? "" : el("h3", {}, "Colour"), tool2.mark === "white" ? "" : el("div", { class: "sws" }, ...swatches(hl ? MARKER : PENS, hl ? ink.marker : ink.color, (c) => set(hl ? { marker: c } : { color: c }))),
-    hl || tool2.mark === "white" ? "" : el("h3", {}, "Thickness"), hl || tool2.mark === "white" ? "" : widths(ink.lw, (lw) => set({ lw })),
+  s.replaceChildren(el("h2", {}, "Mark up"), el("p", {}, "Pick a tool and draw. Use Select to move or change marks."), chosen ? btn("Highlight the selected words", () => { highlightWords(chosen); side(); }, "primary wide") : "", toolGrid(MARKS),
+    el("h3", {}, "Colour"), el("div", { class: "sws" }, ...swatches(hl ? MARKER : PENS, hl ? ink.marker : ink.color, (c) => set(hl ? { marker: c } : { color: c }))),
+    hl ? "" : el("h3", {}, "Thickness"), hl ? "" : widths(ink.lw, (lw) => set({ lw })),
     el("h3", {}, "Stamps"), ...STAMPS.map(([t, c]) => el("button", { class: "stp", style: { color: rgb(PENS[c][1]), borderColor: rgb(PENS[c][1]) }, onclick: () => { const h = 34; place({ from: "mark", type: "shape", kind: "stamp", label: t, color: PENS[c][1], lw: 2, h, w: measure(t, h * 0.52, true).w + h * 0.9 }); } }, t)));
 }
 
@@ -2104,7 +2236,7 @@ async function bringBack(id, st) {
   for (const [k, v] of st.images) images.set(k, v);
   savedState = { pages: [], forms: {} };
   state = { pages: st.pages.map((p) => ({ ...p, id: seqId++, src: map.get(p.src), items: p.items.map((i) => ({ ...i, id: seqId++ })) })), forms: Object.fromEntries(Object.entries(st.forms).filter(([k]) => map.has(+k)).map(([k, v]) => [map.get(+k), Object.fromEntries(Object.entries(v).map(([n, x]) => [/^f:/.test(n) ? n : "f:" + n, x]))])) };
-  past = []; future = []; outName = st.name; fit = true; current = 0; $("#start .last")?.remove();
+  past = []; future = []; outName = st.name; fit = true; fitSide = 0; current = 0; $("#start .last")?.remove();
   busy(); setView("viewer"); await keep(); if (kept) await forget(id);
 }
 
@@ -2185,13 +2317,13 @@ async function askWhere(name, ext) {
   catch (e) { if (e.name === "AbortError") return null; return { name }; }
   finally { asking = false; }
 }
-async function write(where, bytes, type) {
+async function write(where, bytes, type, more = "") {
   if (where.handle) {
     const w = await where.handle.createWritable();
     await w.write(bytes); await w.close();
     const f = await where.handle.getFile();
     if (f.size !== bytes.length) throw new Error("The file on disk is not complete. Please save again.");
-    toast(`Saved ${f.name} (${mb(f.size)}).`, "good");
+    toast(`Saved ${f.name} (${mb(f.size)}).${more}`, "good");
   } else {
     const a = el("a", { href: URL.createObjectURL(new Blob([bytes], { type })), download: where.name });
     document.body.append(a); a.click(); a.remove();
@@ -2199,30 +2331,51 @@ async function write(where, bytes, type) {
     toast(`${where.name} (${mb(bytes.length)}) was sent to your browser's downloads.`, "good");
   }
 }
-async function saveDialog(pages, what) {
+// Where the system's own Save window exists it asks for the name and the place, so nothing is asked twice.
+const canPick = () => !!window.showSaveFilePicker;
+// The first save of a file makes a copy. Later ones go to that same copy, until "Save as a new copy" makes another.
+async function saveDialog(pages, what, fresh) {
   if (!(await settled())) return;
   pages = what === "all" ? state.pages : pages.map((p) => state.pages.find((q) => q.id === p.id) || p);
-  const all = what === "all", items = pages.reduce((n, p) => n + p.items.length, 0);
-  const name = await dialog((f, close) => {
-    const i = el("input", { type: "text", value: outName + (all ? "-edited" : "-pages"), "data-focus": "" });
-    f.append(el("h2", {}, all ? "Save a copy" : `Save ${plural(pages.length, "page")} as a new PDF`),
-      el("p", {}, all ? "This makes a new file. Your original stays as it was." : "The pages also stay in the file you have open."),
-      el("label", { class: "f" }, "File name", i),
-items ? el("p", { class: "warn" }, `What you added on top (${plural(items, "item")}) becomes a permanent part of the new file. You can still move ${items === 1 ? "it" : "things"} here and save again.`) : "",
-      actions(btn("Cancel", () => close()), submit(f, "Save", () => close(i.value))));
-  });
-  if (name == null) return;
-  const where = await askWhere(cleanName(name, "pdf"), "pdf");
+  const all = what === "all", items = pages.reduce((n, p) => n + p.items.length, 0), t = tab, old = all && !fresh ? t.copy : null;
+  const like = outName + (all ? "-edited" + (t.copies ? "-" + (t.copies + 1) : "") : "-pages");
+  let where;
+  if (old) {
+    try { where = (await old.handle.queryPermission?.({ mode: "readwrite" }) ?? "granted") === "granted" || (await old.handle.requestPermission({ mode: "readwrite" })) === "granted" ? old : null; } catch { where = old; }
+    if (!where) return toast(`Not saved. The browser needs your permission to change ${old.name}.`, "bad");
+  } else {
+    const name = canPick() ? like : await dialog((f, close) => {
+      const i = el("input", { type: "text", value: like, "data-focus": "" });
+      f.append(el("h2", {}, all ? "Save a copy" : `Save ${plural(pages.length, "page")} as a new PDF`),
+        el("p", {}, all ? "This makes a new file. Your original stays as it was." : "The pages also stay in the file you have open."),
+        el("label", { class: "f" }, "File name", i),
+        items ? el("p", { class: "warn" }, `What you added on top (${plural(items, "item")}) becomes a permanent part of the new file. You can still move ${items === 1 ? "it" : "things"} here and save again.`) : "",
+        actions(btn("Cancel", () => close()), submit(f, "Save", () => close(i.value))));
+    });
+    if (name == null) return;
+    where = await askWhere(cleanName(name, "pdf"), "pdf");
+  }
   if (!where) return;
   const at = state;
   busy("Saving");
   try {
     const r = await call("build", { forms: state.forms, pages: forEngine(pages) }, { pri: 0, note: busy });
-    await write(where, r.bytes, "application/pdf");
-    if (all) { savedState = at; chrome(); keepSoon(); }
+    try { await write(where, r.bytes, "application/pdf", !old && items ? " What you added is now a permanent part of it. You can still change it here and save again." : ""); }
+    catch (e) { if (!old) throw e; console.warn(e); t.copy = null; chrome(); busy(); return toast(`Not saved. ${old.name} could not be changed. It may be open in another program, or moved. Close it there, or press Save a copy and pick another place.`, "bad", 12000); }
+    if (all) {
+      savedState = at;
+      if (!old) {
+        t.copies = (t.copies || 0) + 1;
+        // Only a file made here is written to again. If the original itself was picked, the Save window asks every time.
+        const name = where.handle?.name, own = new Set(state.pages.map((p) => sources.get(p.src).name));
+        t.copy = name && !own.has(name) ? { handle: where.handle, name } : null;
+      }
+      chrome(); keepSoon();
+    }
   } catch (e) { fail("Not saved.")(e); }
   busy();
 }
+const saveMenu = () => openMenu($("#saveMore"), [{ name: `Save to ${tab.copy.name}`, more: "Ctrl+S", go: () => saveDialog(state.pages, "all") }, { name: "Save as a new copy", more: "Ctrl+Shift+S", go: () => saveDialog(state.pages, "all", true) }]);
 
 async function compressDialog() {
   if (!(await settled())) return;
@@ -2246,13 +2399,13 @@ async function compressDialog() {
   const at = state, after = r.bytes.length, over = pick.level === "target" && after > pick.limit * 1048576;
   const saved = Math.round((1 - after / before) * 100);
   const name = await dialog((f, close) => {
-    const i = el("input", { type: "text", value: outName + "-small", "data-focus": "" });
+    const i = el("input", { type: "text", value: outName + "-small", "data-focus": "" }), named = canPick();
     f.append(el("h2", {}, over ? `Still over ${pick.limit} MB` : saved > 1 ? "Ready to save" : "Already about as small as it gets"),
       el("div", { class: "sizes" }, el("div", {}, mb(before), " ", el("span", {}, "before")), el("div", {}, mb(after), " ", el("span", {}, saved > 1 ? `after, ${saved}% smaller` : "after"))),
       over ? el("p", { class: "warn" }, "Even the strongest setting wasn't enough. Splitting the file into two is the next best option.")
         : r.images ? el("p", { class: "warn" }, `${plural(r.images, "picture")} lost some detail (${({ medium: "200", strong: "144", max: "96" })[r.level]} dpi). Check fine lines and small text in scans before you send it.`)
         : el("p", {}, "No picture quality was lost."),
-      el("label", { class: "f" }, "File name", i), actions(btn("Cancel", () => close()), submit(f, "Save", () => close(i.value))));
+      named ? "" : el("label", { class: "f" }, "File name", i), actions(btn("Cancel", () => close()), submit(f, "Save", () => close(i.value))));
   });
   if (name == null) return;
   const where = await askWhere(cleanName(name, "pdf"), "pdf");
@@ -2599,17 +2752,18 @@ new ResizeObserver(() => { const w = $("#cscroll").clientWidth; if (view === "co
 
 /* ================= keys, drops, start ================= */
 $("#openBtn").onclick = () => choose(); $("#startOpen").onclick = () => choose(); $("#startCompare").onclick = () => tool("compare");
-$("#saveBtn").onclick = () => saveDialog(state.pages, "all");
+$("#saveBtn").onclick = () => saveDialog(state.pages, "all"); $("#saveMore").onclick = saveMenu;
 $("#findBtn").onclick = openFind; $("#printBtn").onclick = printFile;
 $("#undo").onclick = undo; $("#redo").onclick = redo;
 addEventListener("keydown", (e) => {
   if ($("#dlg").open || !$("#busy").hidden) return;
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName) || document.activeElement?.isContentEditable;
   const c = e.ctrlKey || e.metaKey, k = e.key.toLowerCase();
-  if (c && k === "s") { e.preventDefault(); if (state.pages.length) saveDialog(state.pages, "all"); return; }
+  if (c && k === "s") { e.preventDefault(); if (state.pages.length) saveDialog(state.pages, "all", e.shiftKey); return; }
   if (c && k === "o") { e.preventDefault(); return choose(); }
   if (c && k === "f") { e.preventDefault(); return openFind(); }
   if (c && k === "p") { e.preventDefault(); return printFile(); }
+  if (c && k === "g" && !$("#pgbox").hidden) { e.preventDefault(); return $("#pnum").focus(); }
   if (typing) return;
   if (c && k === "z") { e.preventDefault(); return e.shiftKey ? redo() : undo(); }
   if (c && k === "y") { e.preventDefault(); return redo(); }
@@ -2618,6 +2772,13 @@ addEventListener("keydown", (e) => {
   if (c && k === "0") { e.preventDefault(); return fitTo("width"); }
   if (c && k === "a" && view !== "organize") { e.preventDefault(); return selectPage(); }
   if (view === "compare") { if (!c && (k === "n" || k === "p")) stepChange(k === "n" ? 1 : -1); return; }
+  // Page keys move the page wherever the focus is, such as on the tool just clicked.
+  const room = { viewer, compare: $("#cscroll"), organize: $("#grid") }[view];
+  if (!c && !e.altKey && !e.shiftKey && room && !room.contains(document.activeElement)) {
+    const to = { pagedown: room.clientHeight * 0.9, pageup: room.clientHeight * -0.9, home: -1e9, end: 1e9 }[k];
+    if (to) { e.preventDefault(); room.scrollTop += to; return; }
+    if (document.activeElement === document.body && !thing && !selItem && /^arrow(up|down)$/.test(k)) { e.preventDefault(); room.scrollTop += k === "arrowdown" ? 60 : -60; return; }
+  }
   if (view === "organize") {
     if (c && k === "a") { e.preventDefault(); picked = new Set(state.pages.map((p) => p.id)); return markCards(); }
     if ((k === "delete" || k === "backspace") && picked.size) { e.preventDefault(); return removePages(); }

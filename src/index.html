@@ -16,7 +16,7 @@ pdTheme()</script>
 <body>
 <header class="top">
   <div class="brand"><svg class="logo" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#0b6350"/><path d="M19 10h17l11 11v25H19z" fill="#fff"/><path d="M36 10v11h11z" fill="#a9d3c6"/><path d="M25 28h16M25 35h11" fill="none" stroke="#0b6350" stroke-width="3.500" stroke-linecap="round"/><rect x="9" y="46" width="46" height="6" rx="3" fill="#e8a317"/></svg><span>PDF Desk</span></div>
-  <div class="file"><b id="fname">No file open</b><span id="fmeta"></span></div>
+  <div class="file"><b id="fname">No file open</b><span id="pgbox" hidden>Page <input id="pnum" type="text" inputmode="numeric" autocomplete="off" title="Type a page number (Ctrl+G)" aria-label="Page number"> of <span id="pcount"></span></span><span id="fmeta"></span></div>
   <div class="group" id="histBtns">
     <button class="ib" id="undo" title="Undo (Ctrl+Z)" aria-label="Undo"><svg><use href="#i-undo"/></svg></button>
     <button class="ib" id="redo" title="Redo (Ctrl+Y)" aria-label="Redo"><svg><use href="#i-redo"/></svg></button>
@@ -30,13 +30,14 @@ pdTheme()</script>
   <button class="ib" id="printBtn" title="Print (Ctrl+P)" aria-label="Print"><svg><use href="#i-print"/></svg></button>
   <button class="ib" id="themeBtn" title="Theme" aria-label="Theme" aria-haspopup="menu"></button>
   <button class="btn" id="openBtn">Open</button>
-  <button class="btn primary" id="saveBtn">Save a copy</button>
+  <div class="savebox"><button class="btn primary" id="saveBtn">Save a copy</button><button class="btn primary" id="saveMore" title="More ways to save" aria-label="More ways to save" aria-haspopup="menu" hidden><svg><use href="#i-down"/></svg></button></div>
 </header>
 <nav class="dtabs" id="tabs" aria-label="Open files" hidden></nav>
 <div class="body">
   <nav class="rail" id="rail" aria-label="Tools"></nav>
   <div class="thumbbox"><button class="fold" id="foldThumbs" type="button"><span>Pages</span></button><aside class="thumbs" id="thumbs" aria-label="Page list"></aside></div>
   <main id="main">
+    <div class="ebar" id="ebar" hidden></div>
     <div class="tip" id="tip" hidden></div>
     <div class="find" id="find" role="search" hidden></div>
     <section class="start" id="start">
@@ -101,7 +102,7 @@ pdTheme()</script>
 <symbol id="i-m-arrow" viewBox="0 0 24 24"><path d="M5 19 19 5M10 5h9v9"/></symbol>
 <symbol id="i-m-line" viewBox="0 0 24 24"><path d="M5 19 19 5"/></symbol>
 <symbol id="i-m-pen" viewBox="0 0 24 24"><path d="M3 16c3-8 6-10 7-8s-3 8 0 8 4-6 6-6 0 5 5 4"/></symbol>
-<symbol id="i-m-white" viewBox="0 0 24 24"><path d="M4 7h16v10H4zM4 13l6-6M8 17 18 7M14 17l6-6"/></symbol>
+<symbol id="i-erase" viewBox="0 0 24 24"><path d="M4 7h16v10H4zM4 13l6-6M8 17 18 7M14 17l6-6"/></symbol>
 <symbol id="i-m-dist" viewBox="0 0 24 24"><path d="M4 7v10M20 7v10M4 12h16M7 9l-3 3 3 3M17 9l3 3-3 3"/></symbol>
 <symbol id="i-m-run" viewBox="0 0 24 24"><path d="M4 18 9 7l5 8 6-9"/></symbol>
 <symbol id="i-m-area" viewBox="0 0 24 24"><path d="M4 8 14 4l6 7-4 9H6z"/></symbol>

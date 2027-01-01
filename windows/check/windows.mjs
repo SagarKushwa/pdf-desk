@@ -36,7 +36,7 @@ try {
   // Nobody serves the update yet, so this is also a start without internet.
   let p = await start(F); check("opens a PDF", await until(async () => /con tract é/.test(await p.title())), await p.title()); await nap(1500); shot("1-open");
   await p.click("#t-text"); const m = await p.locator("main").first().boundingBox(); await p.mouse.click(m.x + m.width / 2, m.y + 300); await p.keyboard.type("Added on Windows"); await p.keyboard.press("Control+Enter"); await nap(1500);
-  await p.click("#saveBtn"); await p.click("dialog .primary"); await nap(4000); shot("2-save");
+  await p.click("#saveBtn"); await nap(4000); shot("2-save");
   const S = path.join(ps("[Environment]::GetFolderPath('MyDocuments')"), "con tract é-edited.pdf"); fs.rmSync(S, { force: true });
   const did = ps("& ./check/save.ps1"); check("save window", did === "done", did);
   check("saves through the Windows save window", await until(() => fs.existsSync(S) && fs.statSync(S).size > 10000, 15000)); await nap(2000); shot("3-saved"); check("nothing left unsaved", !(await p.title()).startsWith("•"), await p.title());

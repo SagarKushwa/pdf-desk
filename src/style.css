@@ -1,6 +1,6 @@
 /* A page always shows its own colours, so everything on a page keeps the light set. */
 :root,.sheet,.cpage{--ink:#17252b;--soft:#52646b;--line:#cfd8d9;--desk:#dde4e4;--panel:#fbfcfc;--card:#fff;--well:#edf2f1;--tint:#edf2f1;--lift:#ffffff80;--edge:#93a5a6;--dash:#a9b8b8;--go:#0b6350;--go2:#084c3e;--hi:#0b6350;--pick:#d3e6e0;--pickink:#084c3e;--mark:#e8a317;--bad:#a8321f;--note:#fff6de;--noteline:#ecd9a4;--toast:#17252b;--cast:#17252b38;--shade:#17252b59;--veil:#edf2f1e6;--old:#a8231a;--oldbg:#ffe3de;--new:#0f4a9e;--newbg:#dfeaff;--oldmark:#c62f1d;--newmark:#1a62c9;color-scheme:light}
-:root[data-theme=dark]{--ink:#e3ebea;--soft:#a3b4b5;--line:#364547;--desk:#0f1617;--panel:#1a2325;--card:#232e30;--well:#141c1e;--tint:#2e3b3d;--lift:#ffffff0f;--edge:#647779;--dash:#4e6062;--go:#17806a;--go2:#1c937a;--hi:#62c8ac;--pick:#1d4a40;--pickink:#b3e8d7;--mark:#e8a317;--bad:#ff9f8a;--note:#372e17;--noteline:#614f20;--toast:#35474a;--cast:#0009;--shade:#000000a6;--veil:#141c1ee6;--old:#ffb0a3;--oldbg:#4b211b;--new:#abcaff;--newbg:#1b325a;--oldmark:#f0705d;--newmark:#6aa2f7;color-scheme:dark}
+:root[data-theme=dark]{--ink:#e3ebea;--soft:#a3b4b5;--line:#364547;--desk:#0f1617;--panel:#1a2325;--card:#232e30;--well:#141c1e;--tint:#2e3b3d;--lift:#ffffff0f;--edge:#647779;--dash:#4e6062;--go:#17806a;--go2:#13705c;--hi:#62c8ac;--pick:#1d4a40;--pickink:#b3e8d7;--mark:#e8a317;--bad:#ff9f8a;--note:#372e17;--noteline:#614f20;--toast:#35474a;--cast:#0009;--shade:#000000a6;--veil:#141c1ee6;--old:#ffb0a3;--oldbg:#4b211b;--new:#abcaff;--newbg:#1b325a;--oldmark:#f0705d;--newmark:#6aa2f7;color-scheme:dark}
 *{box-sizing:border-box}
 [hidden]{display:none!important}
 html,body{height:100%;margin:0}
@@ -47,7 +47,7 @@ h1,h2,p{margin:0}
 .pic{background:#fff;position:relative;box-shadow:0 1px 3px #17252b40;overflow:hidden}
 .pic canvas{width:100%;height:100%;display:block}
 .pic .mini{position:absolute;pointer-events:none}
-main{flex:1;min-width:0;position:relative;display:flex;flex-direction:column}
+main{flex:1;min-width:0;min-height:0;position:relative;display:flex;flex-direction:column}
 .tip{background:var(--note);border-bottom:1px solid var(--noteline);padding:8px 16px;display:flex;gap:12px;align-items:center;flex:none}
 .tip span{flex:1}
 .tip .ways{display:flex;flex:none;gap:2px;padding:2px;border:1px solid var(--edge);border-radius:8px;background:var(--panel)}
@@ -63,8 +63,9 @@ main{flex:1;min-width:0;position:relative;display:flex;flex-direction:column}
 .drop .install .btn{margin:0}
 .drop .install small{color:var(--soft)}
 .fine{color:var(--soft);font-size:13px}
-.viewer{flex:1;overflow:auto;position:relative;outline:none}
+.viewer{flex:1;min-height:0;overflow:auto;position:relative;outline:none}
 .stack{position:relative;margin:0 auto}
+
 .sheet{position:absolute;background:#fff;box-shadow:0 1px 6px #17252b33}
 .sheet canvas{position:absolute;pointer-events:none}
 .sheet>canvas.base{inset:0;width:100%;height:100%}
@@ -329,3 +330,31 @@ body{height:100dvh}
 .frame{position:absolute;z-index:5;cursor:move;touch-action:none;outline:1.5px solid #0b6350;outline-offset:1px}
 .frame i{position:absolute;width:11px;height:11px;margin:-6px 0 0 -6px;background:#0b6350;border:2px solid #fff;border-radius:3px;box-sizing:border-box}
 @media (max-width:760px){.tip{flex-wrap:wrap}.tip .ways{order:-1}.tip span{order:1;flex-basis:100%}.tip>button{margin-left:auto}}
+
+/* typing on the page, with the buttons in the bar above it */
+.ebar{background:var(--panel);border-bottom:1px solid var(--line);box-shadow:inset 0 3px var(--mark);padding:8px 14px 7px;display:flex;flex-direction:column;gap:8px;flex:none;z-index:6}
+.ebar:not([hidden])~.tip{display:none}
+.tip{min-height:50px}.ebar{min-height:50px}
+.ebar .row{display:flex;gap:8px;align-items:center}.ebar>.row{flex-wrap:wrap}
+.ebar .grow{flex:1;min-width:0;text-align:right;color:var(--soft);font-size:12px}
+.ebar input[type=number]{width:62px}.ebar .btn{padding:6px 13px}
+.ebar .err{color:var(--bad)}
+.ebar textarea{border:1px solid var(--edge);border-radius:5px;padding:7px 9px;resize:none;color:#17252b;color-scheme:light;background:#fff;font-size:15px;line-height:1.35}
+.ebar .rich{max-height:22vh}.ebar textarea:focus{outline:2px solid var(--hi)}
+@media(max-width:1180px){.ebar .grow{font-size:0}.ebar{padding-left:8px;padding-right:8px}.ebar .row{gap:6px}.ebar .fb{min-width:29px}.ebar .sep{margin:0 4px}.ebar .btn{padding:6px 10px}}
+.onpage{position:absolute;z-index:20;color-scheme:light}
+.onpage .rich{min-width:0;max-height:none;overflow:visible;border:0;border-radius:1px;padding:0;word-break:normal}
+.onpage textarea{display:block;border:0;padding:0;margin:0;background:none;resize:none;overflow:hidden;white-space:pre;border-radius:1px}
+.onpage .rich:focus,.onpage textarea:focus{outline:2px solid #0b6350;outline-offset:3px}
+.pop.words{padding:5px;gap:4px}.pop.words .btn{border:0;padding:6px 10px}
+.btn.wide{width:100%;margin:10px 0}
+/* page number and save */
+#pnum{border:1px solid var(--line);border-radius:5px;padding:2px 4px;background:var(--card);color:var(--ink);text-align:center;font-variant-numeric:tabular-nums}
+#pnum:hover{border-color:var(--edge)}
+#fmeta{overflow:hidden;text-overflow:ellipsis;min-width:0}#pgbox{flex:none}.file b{flex:0 1 auto;min-width:40px}
+.savebox{display:flex}.savebox #saveMore{padding:0 7px;border-left-color:#ffffff59;border-radius:0 6px 6px 0}.savebox #saveMore svg{margin:0;width:15px;height:15px}
+.savebox:has(#saveMore:not([hidden])) #saveBtn{border-radius:6px 0 0 6px}
+#printFrame{position:fixed;right:0;bottom:0;width:1px;height:1px;border:0;opacity:0;pointer-events:none}
+/* every tool stays in sight in a low window */
+@media(min-width:701px) and (max-height:765px){.rail{padding:4px 8px;gap:0}.rail button{padding:3px 2px 2px;gap:1px;font-size:11.5px;line-height:15px}.rail svg{width:18px;height:18px}.rail.shut button{padding:7px 2px}}
+@media(min-width:701px) and (max-height:610px){.rail:not(.shut){width:136px;display:grid;grid-template-columns:1fr 1fr;align-content:start}.rail:not(.shut) .fold,.rail:not(.shut) hr{grid-column:1/-1}.rail.shut button{padding:4px 2px}}

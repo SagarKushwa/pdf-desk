@@ -532,7 +532,9 @@ function readPage({ src, index, rot = 0, edits, forms, quick }) {
     const p = k.p, z = p.size * (k.laid?.k || 1), top = k.top0 + k.shift - z * 0.12;
     const c = pt(m, ...xy(p.dir, k.u0, top));
     const seg = p.chars[0].seg;
-    return { id: p.id, text: p.text, x: c[0], y: c[1] + (k.turn || 0), width: k.u1 - k.u0, height: k.bot + k.shift - top + z * 0.05, angle: angleOf(m, p.dir), size: p.size, color: seg.color, now: k.e || null, lines: p.lines.length, align: p.align, runs: runsOf(p) };
+    return { id: p.id, text: p.text, x: c[0], y: c[1] + (k.turn || 0), width: k.u1 - k.u0, height: k.bot + k.shift - top + z * 0.05, angle: angleOf(m, p.dir), size: p.size, color: seg.color, now: k.e || null, lines: p.lines.length, align: p.align, runs: runsOf(p),
+      // What the screen needs to let words be typed over in place.
+      family: fallbackName(seg.font).kind, lead: p.lead, indent: p.first - p.rest, room: (p.lines.length > 1 ? p.u1 : Math.max(p.u1, p.limit || 0)) - p.u0, line: p.lines.map((l) => ({ text: l.text, width: l.u1 - l.u0 })).sort((a, b) => b.width - a.width)[0] };
   });
   return { lines, paras };
 }
@@ -612,7 +614,7 @@ function reusable(font) {
   return reuse.get(font.pointer).ok;
 }
 
-const UNREADABLE = "This PDF doesn't say which letters these are, so this text can't be rewritten. You can erase it and use Add text instead.";
+const UNREADABLE = "This PDF doesn't say which letters these are, so this text can't be rewritten. You can take it out with Edit PDF, Remove for good, and use Add text instead.";
 let wideFont = null;
 function chooseFont(str, own, known, style) {
   if (own && reusable(own)) {
