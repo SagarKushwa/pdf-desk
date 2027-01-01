@@ -72,6 +72,7 @@ main{flex:1;min-width:0;position:relative;display:flex;flex-direction:column}
 .seg{position:absolute;transform-origin:0 0;border:1px solid #0b635040;border-radius:2px;cursor:text}
 .seg:hover{background:#e8a31733;border-color:var(--mark)}
 .seg.changed{border-color:var(--mark);border-style:dashed}
+.layer br::selection,.layer::selection{background:transparent}
 .item{position:absolute;cursor:move;touch-action:none;user-select:none}
 .item img{width:100%;height:100%;display:block;pointer-events:none}
 .item .t{font-family:Helvetica,Arial,"Liberation Sans",sans-serif;line-height:1.2;white-space:pre;position:absolute;left:0;top:0;transform-origin:0 0}
